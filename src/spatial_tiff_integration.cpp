@@ -1,0 +1,746 @@
+#include "spatial_tiff_integration.h"
+#include <gdal.h>
+#include <ogrsf_frmts.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cmath>
+#include <algorithm>
+#include <sys/time.h>
+#include <cctype>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+static double get_time_ms() {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return tv.tv_sec * 1000.0 + tv.tv_usec / 1000.0;
+}
+
+spatial_data_type_t detect_spatial_format(const char* file_path) {
+    if (!file_path) return SPATIAL_SHAPEFILE;
+    
+    const char* ext = strrchr(file_path, '.');
+    if (!ext) return SPATIAL_SHAPEFILE;
+    
+    ext++;
+    
+    if (strcasecmp(ext, "shp") == 0) return SPATIAL_SHAPEFILE;
+    if (strcasecmp(ext, "kml") == 0 || strcasecmp(ext, "kmz") == 0) return SPATIAL_KML;
+    if (strcasecmp(ext, "geojson") == 0 || strcasecmp(ext, "json") == 0) return SPATIAL_GEOJSON;
+    if (strcasecmp(ext, "obj") == 0) return SPATIAL_OBJ;
+    if (strcasecmp(ext, "gml") == 0) return SPATIAL_CITYGML;
+    
+    FILE* fp = fopen(file_path, "r");
+    if (fp) {
+        char header[256];
+        if (fgets(header, sizeof(header), fp)) {
+            if (strstr(header, "KML") || strstr(header, "kml")) {
+                fclose(fp);
+                return SPATIAL_KML;
+            }
+            if (strstr(header, "FeatureCollection") || strstr(header, "geometry")) {
+                fclose(fp);
+                return SPATIAL_GEOJSON;
+            }
+            if (strstr(header, "CityGML") || strstr(header, "citygml")) {
+                fclose(fp);
+                return SPATIAL_CITYGML;
+            }
+        }
+        fclose(fp);
+    }
+    
+    return SPATIAL_SHAPEFILE;
+}
+
+int read_tiff_metadata(const char* tiff_path, tiff_config_t* config) {
+    if (!tiff_path || !config) return -1;
+    
+    memset(config, 0, sizeof(tiff_config_t));
+    strncpy(config->tiff_path, tiff_path, sizeof(config->tiff_path) - 1);
+    
+    GDALAllRegister();
+    
+    GDALDatasetH hDS = GDALOpen(tiff_path, GA_ReadOnly);
+    if (!hDS) {
+        fprintf(stderr, "无法打开 TIFF 文件：%s\n", tiff_path);
+        return -1;
+    }
+    
+    config->width = GDALGetRasterXSize(hDS);
+    config->height = GDALGetRasterYSize(hDS);
+    config->bands = GDALGetRasterCount(hDS);
+    
+    double adfGeoTransform[6];
+    if (GDALGetGeoTransform(hDS, adfGeoTransform) == CE_None) {
+        config->min_lon = adfGeoTransform[0];
+        config->max_lat = adfGeoTransform[3];
+        config->max_lon = adfGeoTransform[0] + adfGeoTransform[1] * config->width;
+        config->min_lat = adfGeoTransform[3] + adfGeoTransform[5] * config->height;
+    }
+    
+    const char* pszProjection = GDALGetProjectionRef(hDS);
+    if (pszProjection && strlen(pszProjection) > 0) {
+        strncpy(config->projection, pszProjection, sizeof(config->projection) - 1);
+    } else {
+        strncpy(config->projection, "EPSG:4326", sizeof(config->projection) - 1);
+    }
+    
+    GDALClose(hDS);
+    return 0;
+}
+
+static GEOSGeometry* ogr_geom_to_geos(OGRGeometryH ogr_geom) {
+    if (!ogr_geom) return NULL;
+    
+    OGRwkbGeometryType geom_type = OGR_G_GetGeometryType(ogr_geom);
+    
+    if (geom_type == wkbPolygon) {
+        int num_rings = OGR_G_GetGeometryCount(ogr_geom);
+        if (num_rings == 0) return NULL;
+        
+        OGRGeometryH outer_ring = OGR_G_GetGeometryRef(ogr_geom, 0);
+        int num_points = OGR_G_GetPointCount(outer_ring);
+        
+        GEOSCoordSequence* coords = GEOSCoordSeq_create(num_points, 2);
+        for (int i = 0; i < num_points; i++) {
+            double x, y, z;
+            OGR_G_GetPoint(outer_ring, i, &x, &y, &z);
+            GEOSCoordSeq_setX(coords, i, x);
+            GEOSCoordSeq_setY(coords, i, y);
+        }
+        
+        GEOSGeometry* ring = GEOSGeom_createLinearRing(coords);
+        GEOSGeometry** holes = NULL;
+        int num_holes = num_rings - 1;
+        
+        if (num_holes > 0) {
+            holes = (GEOSGeometry**)malloc(sizeof(GEOSGeometry*) * num_holes);
+            for (int i = 0; i < num_holes; i++) {
+                OGRGeometryH hole_ring = OGR_G_GetGeometryRef(ogr_geom, i + 1);
+                int hole_points = OGR_G_GetPointCount(hole_ring);
+                GEOSCoordSequence* hole_coords = GEOSCoordSeq_create(hole_points, 2);
+                for (int j = 0; j < hole_points; j++) {
+                    double x, y, z;
+                    OGR_G_GetPoint(hole_ring, j, &x, &y, &z);
+                    GEOSCoordSeq_setX(hole_coords, j, x);
+                    GEOSCoordSeq_setY(hole_coords, j, y);
+                }
+                holes[i] = GEOSGeom_createLinearRing(hole_coords);
+            }
+        }
+        
+        GEOSGeometry* polygon = GEOSGeom_createPolygon(ring, holes, num_holes);
+        if (holes) free(holes);
+        return polygon;
+    }
+    else if (geom_type == wkbPoint) {
+        double x, y, z;
+        OGR_G_GetPoint(ogr_geom, 0, &x, &y, &z);
+        return GEOSGeom_createPointFromXY(x, y);
+    }
+    else if (geom_type == wkbLineString) {
+        int num_points = OGR_G_GetPointCount(ogr_geom);
+        GEOSCoordSequence* coords = GEOSCoordSeq_create(num_points, 2);
+        for (int i = 0; i < num_points; i++) {
+            double x, y, z;
+            OGR_G_GetPoint(ogr_geom, i, &x, &y, &z);
+            GEOSCoordSeq_setX(coords, i, x);
+            GEOSCoordSeq_setY(coords, i, y);
+        }
+        return GEOSGeom_createLineString(coords);
+    }
+    else if (geom_type == wkbMultiPolygon || geom_type == wkbMultiPoint || geom_type == wkbMultiLineString) {
+        int num_geoms = OGR_G_GetGeometryCount(ogr_geom);
+        if (num_geoms == 0) return NULL;
+        
+        GEOSGeometry** geos_geoms = (GEOSGeometry**)malloc(sizeof(GEOSGeometry*) * num_geoms);
+        int valid_count = 0;
+        
+        for (int i = 0; i < num_geoms; i++) {
+            OGRGeometryH sub_ogr = OGR_G_GetGeometryRef(ogr_geom, i);
+            geos_geoms[valid_count] = ogr_geom_to_geos(sub_ogr);
+            if (geos_geoms[valid_count]) valid_count++;
+        }
+        
+        GEOSGeometry* collection = GEOSGeom_createCollection(
+            geom_type == wkbMultiPolygon ? GEOS_MULTIPOLYGON :
+            geom_type == wkbMultiPoint ? GEOS_MULTIPOINT : GEOS_MULTILINESTRING,
+            geos_geoms, valid_count);
+        
+        free(geos_geoms);
+        return collection;
+    }
+    
+    return NULL;
+}
+
+int read_shapefile_geometries(const char* shp_path,
+                               GEOSGeometry** geometries,
+                               int max_geometries) {
+    if (!shp_path || !geometries) return 0;
+    
+    GDALAllRegister();
+    
+    GDALDatasetH hDS = OGROpen(shp_path, FALSE, NULL);
+    if (!hDS) {
+        fprintf(stderr, "无法打开 Shapefile：%s\n", shp_path);
+        return 0;
+    }
+    
+    OGRLayerH hLayer = GDALDatasetGetLayer(hDS, 0);
+    if (!hLayer) {
+        fprintf(stderr, "无法获取 Shapefile 图层：%s\n", shp_path);
+        GDALClose(hDS);
+        return 0;
+    }
+    
+    OGR_L_ResetReading(hLayer);
+    
+    int count = 0;
+    OGRFeatureH hFeature;
+    
+    while ((hFeature = OGR_L_GetNextFeature(hLayer)) != NULL && count < max_geometries) {
+        OGRGeometryH hGeom = OGR_F_GetGeometryRef(hFeature);
+        if (hGeom) {
+            geometries[count] = ogr_geom_to_geos(hGeom);
+            if (geometries[count]) {
+                count++;
+            }
+        }
+        OGR_F_Destroy(hFeature);
+    }
+    
+    GDALClose(hDS);
+    return count;
+}
+
+int read_kml_geometries(const char* kml_path,
+                         GEOSGeometry** geometries,
+                         int max_geometries) {
+    if (!kml_path || !geometries) return 0;
+    
+    GDALAllRegister();
+    
+    GDALDatasetH hDS = OGROpen(kml_path, FALSE, NULL);
+    if (!hDS) {
+        fprintf(stderr, "无法打开 KML 文件：%s\n", kml_path);
+        return 0;
+    }
+    
+    int count = 0;
+    int num_layers = GDALDatasetGetLayerCount(hDS);
+    
+    for (int i = 0; i < num_layers && count < max_geometries; i++) {
+        OGRLayerH hLayer = GDALDatasetGetLayer(hDS, i);
+        if (!hLayer) continue;
+        
+        OGR_L_ResetReading(hLayer);
+        OGRFeatureH hFeature;
+        
+        while ((hFeature = OGR_L_GetNextFeature(hLayer)) != NULL && count < max_geometries) {
+            OGRGeometryH hGeom = OGR_F_GetGeometryRef(hFeature);
+            if (hGeom) {
+                geometries[count] = ogr_geom_to_geos(hGeom);
+                if (geometries[count]) {
+                    count++;
+                }
+            }
+            OGR_F_Destroy(hFeature);
+        }
+    }
+    
+    GDALClose(hDS);
+    return count;
+}
+
+int read_geojson_geometries(const char* geojson_path,
+                             GEOSGeometry** geometries,
+                             int max_geometries) {
+    if (!geojson_path || !geometries) return 0;
+    
+    GDALAllRegister();
+    
+    GDALDatasetH hDS = OGROpen(geojson_path, FALSE, NULL);
+    if (!hDS) {
+        fprintf(stderr, "无法打开 GeoJSON 文件：%s\n", geojson_path);
+        return 0;
+    }
+    
+    int count = 0;
+    int num_layers = GDALDatasetGetLayerCount(hDS);
+    
+    for (int i = 0; i < num_layers && count < max_geometries; i++) {
+        OGRLayerH hLayer = GDALDatasetGetLayer(hDS, i);
+        if (!hLayer) continue;
+        
+        OGR_L_ResetReading(hLayer);
+        OGRFeatureH hFeature;
+        
+        while ((hFeature = OGR_L_GetNextFeature(hLayer)) != NULL && count < max_geometries) {
+            OGRGeometryH hGeom = OGR_F_GetGeometryRef(hFeature);
+            if (hGeom) {
+                geometries[count] = ogr_geom_to_geos(hGeom);
+                if (geometries[count]) {
+                    count++;
+                }
+            }
+            OGR_F_Destroy(hFeature);
+        }
+    }
+    
+    GDALClose(hDS);
+    return count;
+}
+
+int read_whitemodel_geometries(const white_model_config_t* model_config,
+                                GEOSGeometry** geometries,
+                                int max_geometries) {
+    if (!model_config || !geometries) return 0;
+    
+    FILE* fp = fopen(model_config->obj_path, "r");
+    if (!fp) {
+        fprintf(stderr, "无法打开 OBJ 文件：%s\n", model_config->obj_path);
+        return 0;
+    }
+    
+    double vertices[10000][3];
+    int num_vertices = 0;
+    int count = 0;
+    char line[1024];
+    
+    while (fgets(line, sizeof(line), fp)) {
+        if (line[0] == 'v' && line[1] == ' ' && num_vertices < 10000) {
+            sscanf(line, "v %lf %lf %lf", &vertices[num_vertices][0],
+                   &vertices[num_vertices][1], &vertices[num_vertices][2]);
+            num_vertices++;
+        }
+        else if (line[0] == 'f' && line[1] == ' ' && count < max_geometries) {
+            int v1, v2, v3;
+            if (sscanf(line, "f %d %d %d", &v1, &v2, &v3) == 3) {
+                if (v1 > 0 && v1 <= num_vertices &&
+                    v2 > 0 && v2 <= num_vertices &&
+                    v3 > 0 && v3 <= num_vertices) {
+                    
+                    GEOSCoordSequence* coords = GEOSCoordSeq_create(4, 2);
+                    GEOSCoordSeq_setX(coords, 0, vertices[v1-1][0] * model_config->scale_factor);
+                    GEOSCoordSeq_setY(coords, 0, vertices[v1-1][1] * model_config->scale_factor + model_config->base_height);
+                    GEOSCoordSeq_setX(coords, 1, vertices[v2-1][0] * model_config->scale_factor);
+                    GEOSCoordSeq_setY(coords, 1, vertices[v2-1][1] * model_config->scale_factor + model_config->base_height);
+                    GEOSCoordSeq_setX(coords, 2, vertices[v3-1][0] * model_config->scale_factor);
+                    GEOSCoordSeq_setY(coords, 2, vertices[v3-1][1] * model_config->scale_factor + model_config->base_height);
+                    GEOSCoordSeq_setX(coords, 3, vertices[v1-1][0] * model_config->scale_factor);
+                    GEOSCoordSeq_setY(coords, 3, vertices[v1-1][1] * model_config->scale_factor + model_config->base_height);
+                    
+                    GEOSGeometry* ring = GEOSGeom_createLinearRing(coords);
+                    geometries[count] = GEOSGeom_createPolygon(ring, NULL, 0);
+                    count++;
+                }
+            }
+        }
+    }
+    
+    fclose(fp);
+    return count;
+}
+
+int project_geometries_to_tiff(GEOSGeometry** geometries,
+                                int num_geometries,
+                                const tiff_config_t* tiff,
+                                const char* output_image_path) {
+    if (!geometries || !tiff || !output_image_path) return -1;
+    
+    if (tiff->width <= 0 || tiff->height <= 0 || tiff->bands <= 0) {
+        fprintf(stderr, "TIFF 参数无效：%dx%d, bands=%d\n", tiff->width, tiff->height, tiff->bands);
+        return -1;
+    }
+    
+    size_t buffer_size = (size_t)tiff->width * tiff->height * tiff->bands;
+    if (buffer_size > 512 * 1024 * 1024) {
+        fprintf(stderr, "TIFF 缓冲区过大 (%zu MB)，超过 512MB 限制\n", buffer_size / (1024 * 1024));
+        return -1;
+    }
+    
+    GDALAllRegister();
+    
+    const char* driver_name = "GTiff";
+    GDALDriverH hDriver = GDALGetDriverByName(driver_name);
+    if (!hDriver) {
+        fprintf(stderr, "GDAL GTiff 驱动不可用\n");
+        return -1;
+    }
+    
+    char** papszOptions = NULL;
+    papszOptions = CSLSetNameValue(papszOptions, "INTERLEAVE", "PIXEL");
+    papszOptions = CSLSetNameValue(papszOptions, "COMPRESS", "LZW");
+    papszOptions = CSLSetNameValue(papszOptions, "PREDICTOR", "2");
+    
+    GDALDatasetH hOutDS = GDALCreate(hDriver, output_image_path,
+                                      tiff->width, tiff->height, tiff->bands,
+                                      GDT_Byte, papszOptions);
+    CSLDestroy(papszOptions);
+    
+    if (!hOutDS) {
+        fprintf(stderr, "无法创建输出 TIFF：%s\n", output_image_path);
+        return -1;
+    }
+    
+    double adfGeoTransform[6];
+    adfGeoTransform[0] = tiff->min_lon;
+    adfGeoTransform[1] = (tiff->max_lon - tiff->min_lon) / tiff->width;
+    adfGeoTransform[2] = 0;
+    adfGeoTransform[3] = tiff->max_lat;
+    adfGeoTransform[4] = 0;
+    adfGeoTransform[5] = (tiff->min_lat - tiff->max_lat) / tiff->height;
+    GDALSetGeoTransform(hOutDS, adfGeoTransform);
+    GDALSetProjection(hOutDS, tiff->projection);
+    
+    unsigned char* buffer = (unsigned char*)CPLMalloc(buffer_size);
+    memset(buffer, 0, buffer_size);
+    
+    for (int i = 0; i < num_geometries; i++) {
+        if (!geometries[i]) continue;
+        
+        const GEOSGeometry* geom = geometries[i];
+        GEOSGeometry* envelope = GEOSEnvelope(geom);
+        
+        const GEOSCoordSequence* env_seq = GEOSGeom_getCoordSeq(envelope);
+        unsigned int env_size;
+        GEOSCoordSeq_getSize(env_seq, &env_size);
+        
+        double min_x, min_y, max_x, max_y;
+        min_x = max_x = min_y = max_y = 0;
+        
+        if (env_size >= 4) {
+            GEOSCoordSeq_getX(env_seq, 0, &min_x);
+            GEOSCoordSeq_getY(env_seq, 0, &min_y);
+            for (unsigned int k = 1; k < env_size; k++) {
+                double x, y;
+                GEOSCoordSeq_getX(env_seq, k, &x);
+                GEOSCoordSeq_getY(env_seq, k, &y);
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+            }
+        }
+        
+        GEOSGeom_destroy(envelope);
+        
+        int x_min = (int)((min_x - tiff->min_lon) / adfGeoTransform[1]);
+        int y_min = (int)((max_y - tiff->max_lat) / adfGeoTransform[5]);
+        int x_max = (int)((max_x - tiff->min_lon) / adfGeoTransform[1]);
+        int y_max = (int)((min_y - tiff->max_lat) / adfGeoTransform[5]);
+        
+        x_min = std::max(0, x_min);
+        y_min = std::max(0, y_min);
+        x_max = std::min(tiff->width - 1, x_max);
+        y_max = std::min(tiff->height - 1, y_max);
+        
+        for (int y = y_min; y <= y_max; y++) {
+            int inside_count = 0;
+            for (int x = x_min; x <= x_max; x++) {
+                double lon = tiff->min_lon + x * adfGeoTransform[1];
+                double lat = tiff->max_lat + y * adfGeoTransform[5];
+                
+                GEOSGeometry* point = GEOSGeom_createPointFromXY(lon, lat);
+                if (!point) continue;
+                
+                char is_inside = GEOSContains(geom, point) || GEOSWithin(point, geom);
+                GEOSGeom_destroy(point);
+                
+                if (is_inside) {
+                    int idx = (y * tiff->width + x) * tiff->bands;
+                    buffer[idx] = 255;
+                    if (tiff->bands >= 3) {
+                        buffer[idx + 1] = 128;
+                        buffer[idx + 2] = 64;
+                    }
+                    inside_count++;
+                }
+            }
+            
+            if (inside_count == 0 && x_max - x_min > 2) {
+                int step = (x_max - x_min) / 4;
+                if (step < 1) step = 1;
+                for (int x = x_min; x <= x_max; x += step) {
+                    double lon = tiff->min_lon + x * adfGeoTransform[1];
+                    double lat = tiff->max_lat + y * adfGeoTransform[5];
+                    
+                    GEOSGeometry* point = GEOSGeom_createPointFromXY(lon, lat);
+                    if (!point) continue;
+                    
+                    char is_inside = GEOSContains(geom, point) || GEOSWithin(point, geom);
+                    GEOSGeom_destroy(point);
+                    
+                    if (is_inside) {
+                        int idx = (y * tiff->width + x) * tiff->bands;
+                        buffer[idx] = 255;
+                        if (tiff->bands >= 3) {
+                            buffer[idx + 1] = 128;
+                            buffer[idx + 2] = 64;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    
+    for (int band = 0; band < tiff->bands; band++) {
+        GDALRasterBandH hBand = GDALGetRasterBand(hOutDS, band + 1);
+        GDALRasterIO(hBand, GF_Write, 0, 0, tiff->width, tiff->height,
+                     buffer + band, tiff->width, tiff->height, GDT_Byte,
+                     tiff->bands, tiff->width * tiff->bands);
+    }
+    
+    CPLFree(buffer);
+    GDALClose(hOutDS);
+    
+    fprintf(stderr, "整合结果已导出到：%s (%dx%d, %d bands, LZW压缩)\n",
+            output_image_path, tiff->width, tiff->height, tiff->bands);
+    return 0;
+}
+
+int integrate_shp_with_tiff(const char* shp_path,
+                             const tiff_config_t* tiff,
+                             const char* output_path,
+                             integration_result_t* result) {
+    if (!shp_path || !tiff || !output_path || !result) return -1;
+    
+    double start_time = get_time_ms();
+    memset(result, 0, sizeof(integration_result_t));
+    
+    fprintf(stderr, "开始整合 Shapefile 与 TIFF...\n");
+    fprintf(stderr, "  Shapefile: %s\n", shp_path);
+    fprintf(stderr, "  TIFF: %s\n", tiff->tiff_path);
+    
+    GEOSGeometry* geometries[1024];
+    memset(geometries, 0, sizeof(geometries));
+    
+    int num_geometries = read_shapefile_geometries(shp_path, geometries, 1024);
+    if (num_geometries == 0) {
+        snprintf(result->status_message, sizeof(result->status_message),
+                "Shapefile 中未找到几何对象");
+        return -1;
+    }
+    
+    fprintf(stderr, "  读取到 %d 个几何对象\n", num_geometries);
+    
+    int ret = project_geometries_to_tiff(geometries, num_geometries, tiff, output_path);
+    
+    for (int i = 0; i < num_geometries; i++) {
+        if (geometries[i]) {
+            GEOSGeom_destroy(geometries[i]);
+        }
+    }
+    
+    double end_time = get_time_ms();
+    result->processing_time_ms = end_time - start_time;
+    result->num_features = num_geometries;
+    strncpy(result->output_path, output_path, sizeof(result->output_path) - 1);
+    
+    if (ret == 0) {
+        snprintf(result->status_message, sizeof(result->status_message),
+                "整合成功，处理 %d 个要素", num_geometries);
+        fprintf(stderr, "整合完成，耗时：%.2f ms\n", result->processing_time_ms);
+    } else {
+        snprintf(result->status_message, sizeof(result->status_message),
+                "整合失败");
+    }
+    
+    return ret;
+}
+
+int integrate_kml_with_tiff(const char* kml_path,
+                             const tiff_config_t* tiff,
+                             const char* output_path,
+                             integration_result_t* result) {
+    if (!kml_path || !tiff || !output_path || !result) return -1;
+    
+    double start_time = get_time_ms();
+    memset(result, 0, sizeof(integration_result_t));
+    
+    fprintf(stderr, "开始整合 KML 与 TIFF...\n");
+    fprintf(stderr, "  KML: %s\n", kml_path);
+    fprintf(stderr, "  TIFF: %s\n", tiff->tiff_path);
+    
+    GEOSGeometry* geometries[1024];
+    memset(geometries, 0, sizeof(geometries));
+    
+    int num_geometries = read_kml_geometries(kml_path, geometries, 1024);
+    if (num_geometries == 0) {
+        snprintf(result->status_message, sizeof(result->status_message),
+                "KML 中未找到几何对象");
+        return -1;
+    }
+    
+    fprintf(stderr, "  读取到 %d 个几何对象\n", num_geometries);
+    
+    int ret = project_geometries_to_tiff(geometries, num_geometries, tiff, output_path);
+    
+    for (int i = 0; i < num_geometries; i++) {
+        if (geometries[i]) {
+            GEOSGeom_destroy(geometries[i]);
+        }
+    }
+    
+    double end_time = get_time_ms();
+    result->processing_time_ms = end_time - start_time;
+    result->num_features = num_geometries;
+    strncpy(result->output_path, output_path, sizeof(result->output_path) - 1);
+    
+    if (ret == 0) {
+        snprintf(result->status_message, sizeof(result->status_message),
+                "KML 整合成功，处理 %d 个要素", num_geometries);
+    } else {
+        snprintf(result->status_message, sizeof(result->status_message),
+                "KML 整合失败");
+    }
+    
+    return ret;
+}
+
+int integrate_geojson_with_tiff(const char* geojson_path,
+                                 const tiff_config_t* tiff,
+                                 const char* output_path,
+                                 integration_result_t* result) {
+    if (!geojson_path || !tiff || !output_path || !result) return -1;
+    
+    double start_time = get_time_ms();
+    memset(result, 0, sizeof(integration_result_t));
+    
+    fprintf(stderr, "开始整合 GeoJSON 与 TIFF...\n");
+    fprintf(stderr, "  GeoJSON: %s\n", geojson_path);
+    fprintf(stderr, "  TIFF: %s\n", tiff->tiff_path);
+    
+    GEOSGeometry* geometries[1024];
+    memset(geometries, 0, sizeof(geometries));
+    
+    int num_geometries = read_geojson_geometries(geojson_path, geometries, 1024);
+    if (num_geometries == 0) {
+        snprintf(result->status_message, sizeof(result->status_message),
+                "GeoJSON 中未找到几何对象");
+        return -1;
+    }
+    
+    fprintf(stderr, "  读取到 %d 个几何对象\n", num_geometries);
+    
+    int ret = project_geometries_to_tiff(geometries, num_geometries, tiff, output_path);
+    
+    for (int i = 0; i < num_geometries; i++) {
+        if (geometries[i]) {
+            GEOSGeom_destroy(geometries[i]);
+        }
+    }
+    
+    double end_time = get_time_ms();
+    result->processing_time_ms = end_time - start_time;
+    result->num_features = num_geometries;
+    strncpy(result->output_path, output_path, sizeof(result->output_path) - 1);
+    
+    if (ret == 0) {
+        snprintf(result->status_message, sizeof(result->status_message),
+                "GeoJSON 整合成功，处理 %d 个要素", num_geometries);
+    } else {
+        snprintf(result->status_message, sizeof(result->status_message),
+                "GeoJSON 整合失败");
+    }
+    
+    return ret;
+}
+
+int integrate_whitemodel_with_tiff(const white_model_config_t* model_config,
+                                    const tiff_config_t* tiff,
+                                    const char* output_path,
+                                    integration_result_t* result) {
+    if (!model_config || !tiff || !output_path || !result) return -1;
+    
+    double start_time = get_time_ms();
+    memset(result, 0, sizeof(integration_result_t));
+    
+    fprintf(stderr, "开始整合白模数据与 TIFF...\n");
+    fprintf(stderr, "  OBJ: %s\n", model_config->obj_path);
+    fprintf(stderr, "  TIFF: %s\n", tiff->tiff_path);
+    
+    GEOSGeometry* geometries[1024];
+    memset(geometries, 0, sizeof(geometries));
+    
+    int num_geometries = read_whitemodel_geometries(model_config, geometries, 1024);
+    if (num_geometries == 0) {
+        snprintf(result->status_message, sizeof(result->status_message),
+                "白模数据中未找到几何对象");
+        return -1;
+    }
+    
+    fprintf(stderr, "  读取到 %d 个几何对象\n", num_geometries);
+    
+    int ret = project_geometries_to_tiff(geometries, num_geometries, tiff, output_path);
+    
+    for (int i = 0; i < num_geometries; i++) {
+        if (geometries[i]) {
+            GEOSGeom_destroy(geometries[i]);
+        }
+    }
+    
+    double end_time = get_time_ms();
+    result->processing_time_ms = end_time - start_time;
+    result->num_features = num_geometries;
+    strncpy(result->output_path, output_path, sizeof(result->output_path) - 1);
+    
+    if (ret == 0) {
+        snprintf(result->status_message, sizeof(result->status_message),
+                "白模数据整合成功，处理 %d 个要素", num_geometries);
+    } else {
+        snprintf(result->status_message, sizeof(result->status_message),
+                "白模数据整合失败");
+    }
+    
+    return ret;
+}
+
+int auto_integrate_spatial_with_tiff(const char* spatial_data_path,
+                                      const char* tiff_path,
+                                      const char* output_path,
+                                      integration_result_t* result) {
+    if (!spatial_data_path || !tiff_path || !output_path || !result) return -1;
+    
+    fprintf(stderr, "自动整合空间数据与 TIFF...\n");
+    fprintf(stderr, "  空间数据：%s（默认确认所有选项）\n", spatial_data_path);
+    fprintf(stderr, "  TIFF：%s\n", tiff_path);
+    
+    spatial_data_type_t format = detect_spatial_format(spatial_data_path);
+    fprintf(stderr, "  检测到格式：%d\n", format);
+    
+    tiff_config_t tiff;
+    int ret = read_tiff_metadata(tiff_path, &tiff);
+    if (ret != 0) {
+        snprintf(result->status_message, sizeof(result->status_message),
+                "TIFF 元数据读取失败");
+        return -1;
+    }
+    
+    switch (format) {
+        case SPATIAL_SHAPEFILE:
+            return integrate_shp_with_tiff(spatial_data_path, &tiff, output_path, result);
+        case SPATIAL_KML:
+            return integrate_kml_with_tiff(spatial_data_path, &tiff, output_path, result);
+        case SPATIAL_GEOJSON:
+            return integrate_geojson_with_tiff(spatial_data_path, &tiff, output_path, result);
+        case SPATIAL_OBJ:
+        {
+            white_model_config_t model_config;
+            memset(&model_config, 0, sizeof(model_config));
+            strncpy(model_config.obj_path, spatial_data_path, sizeof(model_config.obj_path) - 1);
+            model_config.base_height = 0;
+            model_config.scale_factor = 1.0;
+            return integrate_whitemodel_with_tiff(&model_config, &tiff, output_path, result);
+        }
+        default:
+            snprintf(result->status_message, sizeof(result->status_message),
+                    "不支持的空间数据格式");
+            return -1;
+    }
+}
