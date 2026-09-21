@@ -53,11 +53,21 @@ static enum MHD_Result send_json(struct MHD_Connection *conn, int status,
     return ret;
 }
 
+/* MHD_RESPMEM_PERSISTENT 会引用调用方缓冲直至异步发送完成，栈缓冲在 route
+ * 返回后即失效（UB，表现为偶发乱码响应）——栈上小响应须复制到堆后再发送 */
+static enum MHD_Result send_json_copy(struct MHD_Connection *conn, int status,
+                                      const char *json)
+{
+    char *copy = json ? strdup(json) : NULL;
+    if (!copy) return MHD_NO;
+    return send_json(conn, status, copy, 1);
+}
+
 static enum MHD_Result send_error(struct MHD_Connection *conn, int status, const char *msg)
 {
     char buf[256];
     snprintf(buf, sizeof(buf), "{\"error\":\"%s\"}", msg ? msg : "internal error");
-    return send_json(conn, status, buf, 0);
+    return send_json_copy(conn, status, buf);
 }
 
 /* ---------------- 请求体累积 ---------------- */
@@ -386,7 +396,7 @@ static enum MHD_Result route(struct MHD_Connection *conn, const char *url,
             snprintf(buf, sizeof(buf),
                      "{\"ok\":1,\"service\":\"geos_svr\",\"version\":\"%s\","
                      "\"workers\":%d}", GEOS_SVR_VERSION, g_cfg.workers);
-            return send_json(conn, 200, buf, 0);
+            return send_json_copy(conn, 200, buf);
         }
         if (is_get && !strcmp(url, "/api/geos/tasks")) {
             char *s = task_list_json();
