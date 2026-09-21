@@ -1,4 +1,4 @@
-#include</usr/local/geos/include/geos_c.h>
+#include <geos_c.h>
 #include <stdarg.h>
 
 /** GEOS版本兼容性检查 */

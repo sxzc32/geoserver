@@ -52,9 +52,9 @@ endif
 INCDIR ?= $(PREFIX)/inc
 LIBDIR ?= $(PREFIX)/lib
 
-.PHONY: all lib install uninstall clean
+.PHONY: all lib svr install uninstall clean
 
-all: lib
+all: lib svr
 
 $(LIB_DIR):
 	mkdir -p $@
@@ -74,7 +74,7 @@ $(LIB): $(OBJS) | $(LIB_DIR)
 	    -L/usr/lib/x86_64-linux-gnu -lgdal -lm -lstdc++
 
 clean:
-	rm -f $(OBJS) $(LIB)
+	rm -f $(OBJS) $(LIB) $(SVR_OBJS)
 
 # 安装：库 + 公共头文件到 $(PREFIX)（PREFIX=/path 或 prefix=/path 均可）
 install: $(LIB)
@@ -90,3 +90,34 @@ uninstall:
 	rm -f $(LIBDIR)/libgeosfun.so \
 	      $(INCDIR)/geosfun.h $(INCDIR)/signal_coverage.h $(INCDIR)/spatial_tiff_integration.h
 	@echo "已从 $(PREFIX) 卸载 libgeosfun.so 与公共头文件"
+
+# ---------------------------------------------------------------------------
+# geos_svr 常驻服务（libmicrohttpd REST + 慢任务 worker 线程池）
+# 用法:  make svr        产物 bin/geos_svr
+#        bin/start.sh / bin/stop.sh 启停（主配置 etc/svr.cfg，中间件 etc/{db,redis,mqtt}.cfg）
+# 依赖:  libmicrohttpd / libcjson / libpq / hiredis(复用 zcgeos 本地库) / libmosquitto
+# ---------------------------------------------------------------------------
+SVR_DIR  := $(BASE_DIR)/svr
+BIN_DIR   := $(BASE_DIR)/../bin
+SVR_BIN   := $(BIN_DIR)/geos_svr
+
+HIREDIS_HOME ?= /home/app/packet/source/gitee/zcgeos
+MQ_HOME      ?= /usr/local/mosquitto
+PG_INC       ?= /usr/local/postgresql/include
+
+SVR_INC   := -I$(SVR_DIR) -I/usr/include/postgresql -I$(PG_INC) -I$(HIREDIS_HOME)/inc
+SVR_LIBS  := -lmicrohttpd -lcjson -lpq -lhiredis -lmosquitto -lgeos_c -lpthread -lm
+SVR_LDPATH := -L$(GEOS_DIR)/lib64 -L$(HIREDIS_HOME)/lib -L$(MQ_HOME)/lib \
+    -Wl,-rpath,$(LIB_DIR) -Wl,-rpath,$(HIREDIS_HOME)/lib -Wl,-rpath,$(MQ_HOME)/lib
+
+SVR_OBJS := $(patsubst $(SVR_DIR)/%.c,$(SVR_DIR)/%.o,$(wildcard $(SVR_DIR)/*.c))
+
+$(BIN_DIR):
+	mkdir -p $@
+
+$(SVR_DIR)/%.o: $(SVR_DIR)/%.c
+	$(CC) $(SVR_INC) -c $< -o $@
+
+svr: $(SVR_OBJS) lib | $(BIN_DIR)
+	@echo "链接：$(SVR_BIN)"
+	gcc -g -m64 -o $(SVR_BIN) $(SVR_OBJS) $(LIB) $(SVR_LDPATH) $(SVR_LIBS) -fopenmp

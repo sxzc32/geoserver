@@ -1,2 +1,6 @@
 *.o
 lib/
+bin/geos_svr
+run/
+logs/
+data/
