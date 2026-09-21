@@ -5,6 +5,7 @@
  *   GET  /api/geos/ping                 健康检查
  *   POST /api/geos/coverage             信号覆盖计算（异步任务）
  *   POST /api/geos/integrate            空间数据-TIFF 整合（异步任务）
+ *   POST /api/geos/dem_merge            DEM 高程融合（异步任务）
  *   POST /api/geos/geometry             同步几何运算（见 handle_geometry）
  *   GET  /api/geos/tasks                最近任务列表
  *   GET  /api/geos/task/<id>            任务详情（状态/产物/耗时）
@@ -313,14 +314,25 @@ static enum MHD_Result handle_submit(struct MHD_Connection *conn,
         const cJSON *lon = cJSON_GetObjectItemCaseSensitive(root, "lon");
         const cJSON *lat = cJSON_GetObjectItemCaseSensitive(root, "lat");
         if (!cJSON_IsNumber(lon) || !cJSON_IsNumber(lat)) bad = 1;
+    } else if (!strcmp(type, "dem_merge")) {
+        const cJSON *gj = cJSON_GetObjectItemCaseSensitive(root, "geojson");
+        if (!jstr(root, "dem_path")[0]) bad = 1;
+        /* geojson 允许字符串（内联文本）或对象（内联 JSON），亦可走 geojson_path */
+        if (!jstr(root, "geojson_path")[0] &&
+            !(gj && (cJSON_IsString(gj) || cJSON_IsObject(gj) || cJSON_IsArray(gj))))
+            bad = 1;
     } else {
         if (!jstr(root, "spatial_path")[0] || !jstr(root, "tiff_path")[0]) bad = 1;
     }
     cJSON_Delete(root);
-    if (bad)
-        return send_error(conn, 400,
-            !strcmp(type, "coverage") ? "缺少 lon/lat 数值参数"
-                                      : "缺少 spatial_path/tiff_path");
+    if (bad) {
+        const char *why = !strcmp(type, "coverage")
+                              ? "缺少 lon/lat 数值参数"
+                              : !strcmp(type, "dem_merge")
+                                    ? "缺少 dem_path 或 geojson/geojson_path"
+                                    : "缺少 spatial_path/tiff_path";
+        return send_error(conn, 400, why);
+    }
 
     char id[64];
     if (task_submit(type, body ? body : "{}", id, sizeof(id)) != 0)
@@ -407,6 +419,8 @@ static enum MHD_Result route(struct MHD_Connection *conn, const char *url,
             return handle_submit(conn, body, "coverage");
         if (is_post && !strcmp(url, "/api/geos/integrate"))
             return handle_submit(conn, body, "integrate");
+        if (is_post && !strcmp(url, "/api/geos/dem_merge"))
+            return handle_submit(conn, body, "dem_merge");
         if (is_post && !strcmp(url, "/api/geos/geometry"))
             return handle_geometry(conn, body);
         if (is_get && !strncmp(url, "/api/geos/task/", 15)) {

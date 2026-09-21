@@ -42,7 +42,7 @@ CC=gcc -g -m64 ${INCLUDE} -DGEOS_VERSION_COMPATIBLE=1 -fopenmp -Wno-error=implic
 CXX=g++ -g -m64 ${INCLUDE} -DGEOS_VERSION_COMPATIBLE=1 -std=c++11 -fopenmp
 
 LIB := $(LIB_DIR)/libgeosfun.so
-OBJS := geosfun.o signal_coverage.o spatial_tiff_integration.o
+OBJS := geosfun.o signal_coverage.o spatial_tiff_integration.o dem_merge.o
 
 # 安装前缀：make install PREFIX=/path（或 prefix=/path），默认 /usr/local
 PREFIX ?= /usr/local
@@ -81,14 +81,15 @@ install: $(LIB)
 	install -d $(LIBDIR) $(INCDIR)
 	install -m 755 $(LIB) $(LIBDIR)/libgeosfun.so
 	install -m 644 $(INC_DIR)/geosfun.h $(INC_DIR)/signal_coverage.h \
-	               $(INC_DIR)/spatial_tiff_integration.h $(INCDIR)/
+	               $(INC_DIR)/spatial_tiff_integration.h $(INC_DIR)/dem_merge.h $(INCDIR)/
 	@echo "已安装: $(LIBDIR)/libgeosfun.so"
-	@echo "         $(INCDIR)/geosfun.h $(INCDIR)/signal_coverage.h $(INCDIR)/spatial_tiff_integration.h"
+	@echo "         $(INCDIR)/geosfun.h $(INCDIR)/signal_coverage.h $(INCDIR)/spatial_tiff_integration.h $(INCDIR)/dem_merge.h"
 	@echo "使用时:  -I$(INCDIR) -L$(LIBDIR) -lgeosfun （并链接 -lgeos_c -lgdal，并行加 -fopenmp）"
 
 uninstall:
 	rm -f $(LIBDIR)/libgeosfun.so \
-	      $(INCDIR)/geosfun.h $(INCDIR)/signal_coverage.h $(INCDIR)/spatial_tiff_integration.h
+	      $(INCDIR)/geosfun.h $(INCDIR)/signal_coverage.h $(INCDIR)/spatial_tiff_integration.h \
+	      $(INCDIR)/dem_merge.h
 	@echo "已从 $(PREFIX) 卸载 libgeosfun.so 与公共头文件"
 
 # ---------------------------------------------------------------------------

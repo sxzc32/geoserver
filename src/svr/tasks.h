@@ -1,7 +1,8 @@
 /**
  * tasks.h - 慢任务引擎（异步）与全局计算锁
  *
- * 异步任务：coverage（信号覆盖）/ integrate（空间-TIFF 整合）
+ * 异步任务：coverage（信号覆盖）/ integrate（空间-TIFF 整合）/
+ *          dem_merge（DEM 高程融合）
  * 由 worker 线程池串行执行，产物落 output_dir/<task_id>/ 并打包 zip
  */
 #ifndef GEOS_TASKS_H
@@ -19,10 +20,10 @@ enum {
 
 typedef struct {
     char   id[64];          /* 任务号：g<秒>_<序号> */
-    char   type[16];        /* coverage / integrate */
+    char   type[16];        /* coverage / integrate / dem_merge */
     int    status;          /* TASK_* */
     char   message[512];    /* 结果描述或错误原因 */
-    char   params[2048];    /* 原始请求 JSON（留档/入库） */
+    char   params[8192];    /* 原始请求 JSON（留档；可容纳手绘 GeoJSON） */
     char   out_dir[512];    /* 产物目录 output_dir/<id>/ */
     char   zip_path[512];   /* 打包 zip（完成后生成） */
     double elapsed_ms;      /* 计算耗时（毫秒） */

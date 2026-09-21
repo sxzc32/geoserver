@@ -17,6 +17,7 @@
 #include "geosfun.h"
 #include "signal_coverage.h"
 #include "spatial_tiff_integration.h"
+#include "dem_merge.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -300,6 +301,192 @@ static void run_integrate(GeoTask *t, const char *params_json)
         pack_zip(t);
 }
 
+/* ---------------- DEM 高程融合任务 ---------------- */
+
+/* 读取整个文本文件到 malloc 缓冲（调用方 free）；失败返回 NULL */
+static char *read_text_file(const char *path)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+    long sz = ftell(fp);
+    if (sz < 0 || sz > 32 * 1024 * 1024) { fclose(fp); return NULL; }
+    rewind(fp);
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(fp); return NULL; }
+    size_t rd = fread(buf, 1, (size_t)sz, fp);
+    fclose(fp);
+    buf[rd] = '\0';
+    return buf;
+}
+
+/* GeoJSON（FeatureCollection / 单 Feature / 裸几何）→ 多边形数组与对应高度。
+ * Feature 的 properties.height 优先于 def_height；只接受 Polygon/MultiPolygon。
+ * 成功返回 0，polys/heights/n 回填（调用方销毁几何并 free 数组）。 */
+static int geojson_to_polygons(const char *text, double def_height,
+                               GEOSGeometry ***polys_out, double **heights_out,
+                               int *n_out, char *msg, size_t msgsz)
+{
+    cJSON *root = cJSON_Parse(text);
+    if (!root) {
+        snprintf(msg, msgsz, "GeoJSON 解析失败");
+        return -1;
+    }
+
+    cJSON *feats = cJSON_GetObjectItemCaseSensitive(root, "features");
+    int is_fc = (feats && cJSON_IsArray(feats));
+    int n_total = is_fc ? cJSON_GetArraySize(feats) : 1;
+    if (n_total <= 0) {
+        snprintf(msg, msgsz, "GeoJSON 中没有要素");
+        cJSON_Delete(root);
+        return -1;
+    }
+
+    GEOSGeoJSONReader *reader = GEOSGeoJSONReader_create();
+    GEOSGeometry **polys = calloc((size_t)n_total, sizeof(GEOSGeometry *));
+    double *heights = calloc((size_t)n_total, sizeof(double));
+    if (!reader || !polys || !heights) {
+        snprintf(msg, msgsz, "内存分配失败");
+        if (reader) GEOSGeoJSONReader_destroy(reader);
+        free(polys);
+        free(heights);
+        cJSON_Delete(root);
+        return -1;
+    }
+
+    int n = 0, rc = 0;
+    for (int i = 0; i < n_total; i++) {
+        cJSON *item = is_fc ? cJSON_GetArrayItem(feats, i) : root;
+        cJSON *geom = cJSON_GetObjectItemCaseSensitive(item, "geometry");
+        if (!geom && !is_fc) geom = item; /* 裸几何 */
+        if (!geom) {
+            snprintf(msg, msgsz, "第 %d 个要素缺少 geometry", i + 1);
+            rc = -1;
+            break;
+        }
+        double h = def_height;
+        cJSON *props = cJSON_GetObjectItemCaseSensitive(item, "properties");
+        cJSON *ph = props ? cJSON_GetObjectItemCaseSensitive(props, "height") : NULL;
+        if (ph && cJSON_IsNumber(ph)) h = ph->valuedouble;
+
+        char *gj = cJSON_PrintUnformatted(geom);
+        GEOSGeometry *g = gj ? GEOSGeoJSONReader_readGeometry(reader, gj) : NULL;
+        free(gj);
+        if (!g) {
+            snprintf(msg, msgsz, "第 %d 个几何解析失败", i + 1);
+            rc = -1;
+            break;
+        }
+        int tid = GEOSGeomTypeId(g);
+        if (tid != GEOS_POLYGON && tid != GEOS_MULTIPOLYGON) {
+            snprintf(msg, msgsz, "第 %d 个几何非 Polygon/MultiPolygon", i + 1);
+            GEOSGeom_destroy(g);
+            rc = -1;
+            break;
+        }
+        polys[n] = g;
+        heights[n] = h;
+        n++;
+    }
+    GEOSGeoJSONReader_destroy(reader);
+    cJSON_Delete(root);
+
+    if (rc != 0) {
+        for (int i = 0; i < n; i++) GEOSGeom_destroy(polys[i]);
+        free(polys);
+        free(heights);
+        return -1;
+    }
+    *polys_out = polys;
+    *heights_out = heights;
+    *n_out = n;
+    return 0;
+}
+
+static void run_dem_merge(GeoTask *t, const char *params_json)
+{
+    cJSON *p = cJSON_Parse(params_json);
+    int rc = -1;
+    char msg[512] = "";
+    double t0 = mono_ms();
+
+    if (!p) {
+        snprintf(msg, sizeof(msg), "参数 JSON 解析失败");
+    } else {
+        const char *dem   = jstr(p, "dem_path");
+        const char *gjf   = jstr(p, "geojson_path");
+        double height     = jnum(p, "height", 0);
+        int mode          = (int)jnum(p, "mode", 0);
+
+        /* geojson 允许字符串或内联对象，统一展开为文本 */
+        const cJSON *gjobj = cJSON_GetObjectItemCaseSensitive(p, "geojson");
+        char *gj_text = NULL;
+        if (gjobj && !cJSON_IsString(gjobj))
+            gj_text = cJSON_PrintUnformatted(gjobj);
+        const char *gj = (gjobj && cJSON_IsString(gjobj) && gjobj->valuestring)
+                             ? gjobj->valuestring : gj_text;
+
+        const char *text = NULL;   /* GeoJSON 文本 */
+        char *heap_text  = NULL;   /* 文件方式读取的缓冲（结束时 free） */
+        if (!dem[0]) {
+            snprintf(msg, sizeof(msg), "缺少 dem_path 参数");
+        } else if (gj && gj[0]) {
+            text = gj;
+            /* 手绘 GeoJSON 留档到产物目录（尽力而为） */
+            char draw[700];
+            snprintf(draw, sizeof(draw), "%s/draw.geojson", t->out_dir);
+            FILE *fp = fopen(draw, "wb");
+            if (fp) {
+                fwrite(gj, 1, strlen(gj), fp);
+                fclose(fp);
+            }
+        } else if (gjf[0]) {
+            heap_text = read_text_file(gjf);
+            if (!heap_text)
+                snprintf(msg, sizeof(msg), "GeoJSON 文件读取失败: %.200s", gjf);
+            text = heap_text ? heap_text : "";
+        } else {
+            snprintf(msg, sizeof(msg), "缺少 geojson/geojson_path 参数");
+        }
+
+        if (text && text[0]) {
+            GEOSGeometry **polys = NULL;
+            double *heights = NULL;
+            int n = 0;
+            if (geojson_to_polygons(text, height, &polys, &heights, &n,
+                                    msg, sizeof(msg)) == 0) {
+                char out[600];
+                snprintf(out, sizeof(out), "%s/dem_merged.tif", t->out_dir);
+                char stat[512] = "";
+                /* ---- 计算段：持全局计算锁 ---- */
+                pthread_mutex_lock(&g_geo_lock);
+                rc = merge_elevation(dem, polys, heights, n, mode, out,
+                                     stat, sizeof(stat));
+                pthread_mutex_unlock(&g_geo_lock);
+                /* ---- 计算段结束 ---- */
+                if (rc == 0)
+                    snprintf(msg, sizeof(msg), "DEM 高程融合完成：%d 个多边形，%s",
+                             n, stat);
+                else
+                    snprintf(msg, sizeof(msg), "DEM 高程融合失败: %.200s", stat);
+                for (int i = 0; i < n; i++) GEOSGeom_destroy(polys[i]);
+                free(polys);
+                free(heights);
+            }
+        }
+        free(heap_text);
+        free(gj_text);
+        cJSON_Delete(p);
+    }
+
+    t->elapsed_ms  = mono_ms() - t0;
+    t->finished_at = now_s();
+    snprintf(t->message, sizeof(t->message), "%s", msg);
+    t->status = rc == 0 ? TASK_DONE : TASK_ERROR;
+    if (t->status == TASK_DONE)
+        pack_zip(t);
+}
+
 static void execute(GeoTask *t)
 {
     t->started_at = now_s();
@@ -310,6 +497,7 @@ static void execute(GeoTask *t)
 
     if (!strcmp(t->type, "coverage"))       run_coverage(t, t->params);
     else if (!strcmp(t->type, "integrate")) run_integrate(t, t->params);
+    else if (!strcmp(t->type, "dem_merge")) run_dem_merge(t, t->params);
     else {
         t->status = TASK_ERROR;
         snprintf(t->message, sizeof(t->message), "未知任务类型: %s", t->type);
