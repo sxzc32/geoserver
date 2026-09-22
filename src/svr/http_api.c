@@ -147,7 +147,9 @@ static cJSON *geom_ok(const char *op, GeometryResult *r)
 {
     if (r->error_code != 0)
         return jerr(op, r->error_msg);
-    char *w = geometry_to_wkt(r->geom, DIM_2D, 8);
+    /* 按几何实际维度输出：3D 输入的结果保留 Z（此前硬编码 2D 会静默丢 Z） */
+    int out_dim = GEOSGeom_getCoordinateDimension(r->geom) >= 3 ? DIM_3D : DIM_2D;
+    char *w = geometry_to_wkt(r->geom, out_dim, 8);
     cJSON *o = cJSON_CreateObject();
     cJSON_AddNumberToObject(o, "ok", 1);
     cJSON_AddStringToObject(o, "op", op);
