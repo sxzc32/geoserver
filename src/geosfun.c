@@ -1656,11 +1656,43 @@ GeometryResult spatial_triangulate(const GEOSGeometry *geom, int only_edges) {
         return create_result(NULL, -1, "输入几何对象为空");
     }
     
-    GEOSGeometry *tri = NULL /* GEOSTriangulatePolygon(geom) */ ;
+    GEOSGeometry *tri = GEOSConstrainedDelaunayTriangulation(geom);
     if (!tri) {
-        return create_result(NULL, -1, "三角化失败");
+        return create_result(NULL, -1, "三角化失败(输入须为面/多面)");
     }
-    
+
+    if (only_edges) {
+        int n = GEOSGetNumGeometries(tri);
+        if (n < 1) {
+            GEOSGeom_destroy(tri);
+            return create_result(NULL, -1, "三角化失败");
+        }
+        GEOSGeometry **edges = calloc((size_t)n, sizeof(*edges));
+        if (!edges) {
+            GEOSGeom_destroy(tri);
+            return create_result(NULL, -1, "内存分配失败");
+        }
+        for (int i = 0; i < n; i++) {
+            edges[i] = GEOSBoundary(GEOSGetGeometryN(tri, i));
+            if (!edges[i]) {
+                for (int j = 0; j < i; j++) GEOSGeom_destroy(edges[j]);
+                free(edges);
+                GEOSGeom_destroy(tri);
+                return create_result(NULL, -1, "三角化失败");
+            }
+        }
+        GEOSGeom_destroy(tri);
+        GEOSGeometry *out = GEOSGeom_createCollection(GEOS_MULTILINESTRING,
+                                                      edges, (unsigned int)n);
+        if (!out) {
+            for (int j = 0; j < n; j++) GEOSGeom_destroy(edges[j]);
+            free(edges);
+            return create_result(NULL, -1, "三角化失败");
+        }
+        free(edges);
+        return create_result(out, 0, NULL);
+    }
+
     return create_result(tri, 0, NULL);
 }
 

@@ -117,6 +117,10 @@ int main(void)
 
     geo("{\"op\":\"triangulate\",\"wkt\":\"POLYGON((0 0,4 0,4 4,0 4,0 0))\"}");
     check_code("triangulate 返回 200", 200);
+    check_contains("triangulate 输出三角面", "POLYGON");
+
+    geo("{\"op\":\"triangulate\",\"wkt\":\"POLYGON((0 0,4 0,4 4,0 4,0 0))\",\"only_edges\":1}");
+    check_contains("triangulate only_edges 输出边线", "MULTILINESTRING");
 
     geo("{\"op\":\"skeleton\",\"wkt\":\"POLYGON((0 0,10 0,10 4,0 4,0 0))\"}");
     check_code("skeleton 返回 200", 200);
