@@ -6,7 +6,7 @@ export GEOS_URL="${1:-${GEOS_URL:-http://127.0.0.1:8690}}"
 echo "目标服务: $GEOS_URL"
 make >/dev/null || { echo "编译失败"; exit 2; }
 rc=0
-for t in t_ping t_geometry t_tasks t_integrate t_dem_merge t_coverage; do
+for t in t_ping t_geometry t_features t_tasks t_integrate t_dem_merge t_coverage; do
     echo
     echo "======= $t ======="
     bin/$t || rc=1

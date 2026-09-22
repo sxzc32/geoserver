@@ -907,6 +907,16 @@ DistanceResult spatial_nearest_points_3d(const GEOSGeometry *geom1,
                                          const GEOSGeometry *geom2);
 
 /**
+ * @ingroup utilities
+ * @brief 几何对象转 hex WKB 字符串
+ *
+ * @param[in] geom 几何对象
+ *
+ * @return char* 大写十六进制 WKB（NUL 结尾，调用者 geos_free 释放），失败返回 NULL
+ */
+char* spatial_to_wkb_hex(const GEOSGeometry *geom);
+
+/**
  * @ingroup measurement
  * @brief 计算 2D 长度
  * @details 计算线或多线几何的二维长度

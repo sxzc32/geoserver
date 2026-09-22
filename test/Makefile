@@ -2,7 +2,7 @@
 CC      ?= gcc
 CFLAGS  ?= -O2 -Wall -Wextra
 BIN     = bin
-TARGETS = $(BIN)/t_ping $(BIN)/t_geometry $(BIN)/t_tasks \
+TARGETS = $(BIN)/t_ping $(BIN)/t_geometry $(BIN)/t_tasks $(BIN)/t_features \
           $(BIN)/t_integrate $(BIN)/t_dem_merge $(BIN)/t_coverage
 LIB     = httpc.o testlib.o
 

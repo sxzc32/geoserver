@@ -7,6 +7,10 @@
  *   POST /api/geos/integrate            空间数据-TIFF 整合（异步任务）
  *   POST /api/geos/dem_merge            DEM 高程融合（异步任务）
  *   POST /api/geos/geometry             同步几何运算（见 handle_geometry）
+ *   GET  /api/geos/features             空间对象列表（bbox/fclass/q 过滤）
+ *   POST /api/geos/features             创建空间对象
+ *   POST /api/geos/features/query       空间关系查询（bbox 粗筛 + GEOS 精查）
+ *   GET/PUT/DELETE /api/geos/features/<id>  对象详情/更新/删除
  *   GET  /api/geos/tasks                最近任务列表
  *   GET  /api/geos/task/<id>            任务详情（状态/产物/耗时）
  *   GET  /api/geos/task/<id>/file?name= 任务产物下载（防目录逃逸）
@@ -25,11 +29,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <math.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <cjson/cJSON.h>
 #include "geosfun.h"
+#include "db.h"
 
 #define GEOS_SVR_VERSION "1.0.0"
 
@@ -171,13 +177,15 @@ static enum MHD_Result handle_geometry(struct MHD_Connection *conn, const char *
     const char *wkt1 = jstr(root, "wkt");
     const char *wkt2 = jstr(root, "wkt2");
 
-    GeometryResult gr = geometry_from_wkt(wkt1, DIM_2D);
-    if (gr.error_code != 0) {
-        resp = jerr(op, "wkt 解析失败（或未提供）");
-        status = 400;
-        goto out;
+    if (strcmp(op, "from_wkb") != 0) {
+        GeometryResult gr = geometry_from_wkt(wkt1, DIM_2D);
+        if (gr.error_code != 0) {
+            resp = jerr(op, "wkt 解析失败（或未提供）");
+            status = 400;
+            goto out;
+        }
+        g1 = gr.geom;
     }
-    g1 = gr.geom;
 
     if (!strcmp(op, "type")) {
         resp = cJSON_CreateObject();
@@ -289,6 +297,218 @@ static enum MHD_Result handle_geometry(struct MHD_Connection *conn, const char *
             cJSON_AddNumberToObject(resp, "ok", 1);
             cJSON_AddBoolToObject(resp, "bool", v);
         }
+    /* ---------- 扩展算子：量算/分析/处理/仿射/转换 ---------- */
+    } else if (!strcmp(op, "hausdorff") || !strcmp(op, "frechet") ||
+               !strcmp(op, "distance_3d") || !strcmp(op, "distance_nearest") ||
+               !strcmp(op, "distance_nearest_3d")) {
+        GeometryResult g2r = geometry_from_wkt(wkt2, DIM_2D);
+        if (g2r.error_code != 0) {
+            resp = jerr(op, "wkt2 解析失败（或未提供）");
+            status = 400;
+            goto out;
+        }
+        g2 = g2r.geom;
+        resp = cJSON_CreateObject();
+        cJSON_AddNumberToObject(resp, "ok", 1);
+        cJSON_AddStringToObject(resp, "op", op);
+        if (!strcmp(op, "hausdorff")) {
+            double d = spatial_hausdorff_distance(g1, g2,
+                                                 jnum(root, "densify_fraction", 0.0));
+            if (d < 0) { cJSON_Delete(resp); resp = jerr(op, "hausdorff 计算失败"); status = 500; }
+            else cJSON_AddNumberToObject(resp, "value", d);
+        } else if (!strcmp(op, "frechet")) {
+            double d = spatial_frechet_distance(g1, g2, jnum(root, "densify", 0.0));
+            if (d < 0) { cJSON_Delete(resp); resp = jerr(op, "frechet 计算失败"); status = 500; }
+            else cJSON_AddNumberToObject(resp, "value", d);
+        } else if (!strcmp(op, "distance_3d")) {
+            double d = spatial_distance_3d(g1, g2);
+            if (d < 0) { cJSON_Delete(resp); resp = jerr(op, "3D 距离计算失败"); status = 500; }
+            else cJSON_AddNumberToObject(resp, "value", d);
+        } else {
+            DistanceResult nr = !strcmp(op, "distance_nearest_3d")
+                              ? spatial_nearest_points_3d(g1, g2)
+                              : spatial_nearest_points_2d(g1, g2);
+            if (nr.error_code != 0) {
+                cJSON_Delete(resp); resp = jerr(op, nr.error_msg); status = 500;
+            } else {
+                cJSON_AddNumberToObject(resp, "distance", nr.distance);
+                cJSON *np = cJSON_CreateObject();
+                cJSON_AddNumberToObject(np, "x1", nr.x1);
+                cJSON_AddNumberToObject(np, "y1", nr.y1);
+                cJSON_AddNumberToObject(np, "x2", nr.x2);
+                cJSON_AddNumberToObject(np, "y2", nr.y2);
+                if (!strcmp(op, "distance_nearest_3d")) {
+                    cJSON_AddNumberToObject(np, "z1", nr.z1);
+                    cJSON_AddNumberToObject(np, "z2", nr.z2);
+                }
+                cJSON_AddItemToObject(resp, "nearest", np);
+            }
+        }
+    } else if (!strcmp(op, "length_3d")) {
+        double d = spatial_length_3d(g1);
+        if (d < 0) {
+            resp = jerr(op, "3D 长度计算失败（需线类型）");
+            status = 500;
+        } else {
+            resp = cJSON_CreateObject();
+            cJSON_AddNumberToObject(resp, "ok", 1);
+            cJSON_AddStringToObject(resp, "op", op);
+            cJSON_AddNumberToObject(resp, "value", d);
+        }
+    } else if (!strcmp(op, "voronoi")) {
+        GeometryResult r = spatial_voronoi_diagram(g1, jnum(root, "tolerance", 0.0),
+                                                   (int)jnum(root, "only_edges", 0), NULL);
+        resp = geom_ok(op, &r);
+    } else if (!strcmp(op, "delaunay")) {
+        GeometryResult r = spatial_delaunay_triangulation(g1, jnum(root, "tolerance", 0.0),
+                                                          (int)jnum(root, "only_edges", 0));
+        resp = geom_ok(op, &r);
+    } else if (!strcmp(op, "densify")) {
+        GeometryResult r = spatial_densify(g1, jnum(root, "tolerance", 0.05));
+        resp = geom_ok(op, &r);
+    } else if (!strcmp(op, "boundary")) {
+        GeometryResult r = spatial_boundary(g1);
+        resp = geom_ok(op, &r);
+    } else if (!strcmp(op, "intersection_precise")) {
+        GeometryResult g2r = geometry_from_wkt(wkt2, DIM_2D);
+        if (g2r.error_code != 0) {
+            resp = jerr(op, "wkt2 解析失败（或未提供）");
+            status = 400;
+            goto out;
+        }
+        g2 = g2r.geom;
+        GeometryResult r = spatial_intersection_precise(g1, g2);
+        resp = geom_ok(op, &r);
+    } else if (!strcmp(op, "triangulate")) {
+        GeometryResult r = spatial_triangulate(g1, (int)jnum(root, "only_edges", 0));
+        resp = geom_ok(op, &r);
+    } else if (!strcmp(op, "extract_unique_points")) {
+        GeometryResult r = spatial_extract_unique_points(g1);
+        resp = geom_ok(op, &r);
+    } else if (!strcmp(op, "skeleton")) {
+        GeometryResult r = spatial_skeleton(g1, jnum(root, "tolerance", 0.0));
+        resp = geom_ok(op, &r);
+    } else if (!strcmp(op, "affine") || !strcmp(op, "translate") ||
+               !strcmp(op, "scale") || !strcmp(op, "rotate")) {
+        AffineMatrix2D mat;
+        memset(&mat, 0, sizeof(mat));
+        if (!strcmp(op, "translate")) {
+            mat.m[0] = 1.0; mat.m[3] = 1.0;
+            mat.m[4] = jnum(root, "dx", 0.0);
+            mat.m[5] = jnum(root, "dy", 0.0);
+        } else if (!strcmp(op, "scale")) {
+            mat.m[0] = jnum(root, "sx", 1.0);
+            mat.m[3] = jnum(root, "sy", 1.0);
+            /* 绕参考点 (cx,cy) 缩放，默认原点 */
+            double cx = jnum(root, "cx", 0.0), cy = jnum(root, "cy", 0.0);
+            mat.m[4] = cx - cx * mat.m[0];
+            mat.m[5] = cy - cy * mat.m[3];
+        } else if (!strcmp(op, "rotate")) {
+            double rad = jnum(root, "angle", 0.0) * M_PI / 180.0;
+            double cx = jnum(root, "cx", 0.0), cy = jnum(root, "cy", 0.0);
+            double co = cos(rad), si = sin(rad);
+            /* m[6]=[a,b,d,e,xoff,yoff]: x'=a*x+b*y+xoff, y'=d*x+e*y+yoff */
+            mat.m[0] = co;  mat.m[1] = -si;
+            mat.m[2] = si;  mat.m[3] = co;
+            mat.m[4] = cx - co * cx + si * cy;
+            mat.m[5] = cy - si * cx - co * cy;
+        } else {
+            mat.m[0] = jnum(root, "a", 1.0);
+            mat.m[1] = jnum(root, "b", 0.0);
+            mat.m[2] = jnum(root, "d", 0.0);
+            mat.m[3] = jnum(root, "e", 1.0);
+            mat.m[4] = jnum(root, "xoff", 0.0);
+            mat.m[5] = jnum(root, "yoff", 0.0);
+        }
+        GeometryResult r = spatial_affine_transform_2d(g1, &mat);
+        resp = geom_ok(op, &r);
+    } else if (!strcmp(op, "relate") || !strcmp(op, "relate_pattern")) {
+        GeometryResult g2r = geometry_from_wkt(wkt2, DIM_2D);
+        if (g2r.error_code != 0) {
+            resp = jerr(op, "wkt2 解析失败（或未提供）");
+            status = 400;
+            goto out;
+        }
+        g2 = g2r.geom;
+        if (!strcmp(op, "relate")) {
+            char *matrix = spatial_relate(g1, g2);
+            if (!matrix) {
+                resp = jerr(op, "relate 计算失败");
+                status = 500;
+            } else {
+                resp = cJSON_CreateObject();
+                cJSON_AddNumberToObject(resp, "ok", 1);
+                cJSON_AddStringToObject(resp, "op", op);
+                cJSON_AddStringToObject(resp, "text", matrix);
+                geos_free(matrix);
+            }
+        } else {
+            const char *pattern = jstr(root, "pattern");
+            if (!*pattern) {
+                resp = jerr(op, "缺少 pattern 参数（如 T*F**F***）");
+                status = 400;
+            } else {
+                int v = spatial_relate_pattern(g1, g2, pattern);
+                resp = cJSON_CreateObject();
+                cJSON_AddNumberToObject(resp, "ok", 1);
+                cJSON_AddBoolToObject(resp, "bool", v);
+            }
+        }
+    } else if (!strcmp(op, "normalize")) {
+        GeometryResult r = geometry_normalize(g1);
+        resp = geom_ok(op, &r);
+    } else if (!strcmp(op, "dimension") || !strcmp(op, "coordinate_dimension") ||
+               !strcmp(op, "num_geometries") || !strcmp(op, "num_interior_rings")) {
+        int v = !strcmp(op, "dimension")            ? geometry_dimension(g1)
+              : !strcmp(op, "coordinate_dimension") ? geometry_coordinate_dimension(g1)
+              : !strcmp(op, "num_geometries")       ? geometry_num_geometries(g1)
+                                                    : geometry_num_interior_rings(g1);
+        resp = cJSON_CreateObject();
+        cJSON_AddNumberToObject(resp, "ok", 1);
+        cJSON_AddStringToObject(resp, "op", op);
+        cJSON_AddNumberToObject(resp, "value", v);
+    } else if (!strcmp(op, "to_wkb")) {
+        char *hex = spatial_to_wkb_hex(g1);
+        if (!hex) {
+            resp = jerr(op, "WKB 编码失败");
+            status = 500;
+        } else {
+            resp = cJSON_CreateObject();
+            cJSON_AddNumberToObject(resp, "ok", 1);
+            cJSON_AddStringToObject(resp, "op", op);
+            cJSON_AddStringToObject(resp, "result", hex);
+            geos_free(hex);
+        }
+    } else if (!strcmp(op, "from_wkb")) {
+        const char *hex = jstr(root, "wkb_hex");
+        size_t hlen = strlen(hex);
+        if (hlen < 2 || hlen % 2 != 0) {
+            resp = jerr(op, "wkb_hex 无效（需偶数长度十六进制）");
+            status = 400;
+        } else {
+            size_t blen = hlen / 2;
+            unsigned char *buf = malloc(blen);
+            if (!buf) {
+                resp = jerr(op, "out of memory");
+                status = 500;
+            } else {
+                int bad = 0;
+                for (size_t i = 0; i < blen && !bad; i++) {
+                    unsigned byte = 0;
+                    if (sscanf(hex + i * 2, "%2x", &byte) != 1) bad = 1;
+                    else buf[i] = (unsigned char)byte;
+                }
+                if (bad) {
+                    free(buf);
+                    resp = jerr(op, "wkb_hex 含非十六进制字符");
+                    status = 400;
+                } else {
+                    GeometryResult r = geometry_from_wkb(buf, blen);
+                    free(buf);
+                    resp = geom_ok(op, &r);
+                }
+            }
+        }
     } else {
         resp = jerr(op, "不支持的 op");
         status = 400;
@@ -395,6 +615,292 @@ static enum MHD_Result handle_task_zip(struct MHD_Connection *conn, const char *
     return send_file(conn, t.zip_path, name);
 }
 
+/* ---------------- 空间对象 CRUD/查询 ---------------- */
+
+/* WKT → 几何 + 包围盒（调用方持有 geo_lock；成功返回 0） */
+static int feature_bbox_from_wkt(const char *wkt, GEOSGeometry **out_g,
+                                 double *minx, double *miny,
+                                 double *maxx, double *maxy)
+{
+    GeometryResult gr = geometry_from_wkt(wkt, DIM_2D);
+    if (gr.error_code != 0) return -1;
+    *out_g = gr.geom;
+    if (GEOSGeom_getXMin(gr.geom, minx) != 1 ||
+        GEOSGeom_getYMin(gr.geom, miny) != 1 ||
+        GEOSGeom_getXMax(gr.geom, maxx) != 1 ||
+        GEOSGeom_getYMax(gr.geom, maxy) != 1)
+        return -1;
+    return 0;
+}
+
+static cJSON *feature_to_json(const GeoFeature *f)
+{
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "id", (double)f->id);
+    cJSON_AddStringToObject(o, "name", f->name);
+    cJSON_AddStringToObject(o, "fclass", f->fclass);
+    cJSON_AddStringToObject(o, "wkt", f->wkt ? f->wkt : "");
+    cJSON_AddNumberToObject(o, "minx", f->minx);
+    cJSON_AddNumberToObject(o, "miny", f->miny);
+    cJSON_AddNumberToObject(o, "maxx", f->maxx);
+    cJSON_AddNumberToObject(o, "maxy", f->maxy);
+    if (f->properties && *f->properties) {
+        cJSON *props = cJSON_Parse(f->properties);
+        if (props) cJSON_AddItemToObject(o, "properties", props);
+        else cJSON_AddStringToObject(o, "properties", f->properties);
+    }
+    cJSON_AddNumberToObject(o, "created_at", (double)f->created_at);
+    cJSON_AddNumberToObject(o, "updated_at", (double)f->updated_at);
+    return o;
+}
+
+/* properties 字段：字符串或对象/数组均可（对象序列化为 JSONB） */
+static const char *feature_props_of(cJSON *root, char *buf, size_t buf_len)
+{
+    const cJSON *pj = cJSON_GetObjectItemCaseSensitive(root, "properties");
+    if (!pj) return NULL;
+    if (cJSON_IsString(pj)) {
+        return (pj->valuestring && *pj->valuestring) ? pj->valuestring : NULL;
+    }
+    if (cJSON_IsObject(pj) || cJSON_IsArray(pj)) {
+        char *s = cJSON_PrintUnformatted((cJSON *)pj);
+        if (!s) return NULL;
+        snprintf(buf, buf_len, "%s", s);
+        free(s);
+        return buf;
+    }
+    return NULL;
+}
+
+/* POST /api/geos/features  {name,fclass,wkt,properties} */
+static enum MHD_Result handle_feature_create(struct MHD_Connection *conn,
+                                             const char *body)
+{
+    cJSON *root = cJSON_Parse(body ? body : "");
+    if (!root) return send_error(conn, 400, "JSON 解析失败");
+    const char *name = jstr(root, "name");
+    const char *fclass = jstr(root, "fclass");
+    const char *wkt = jstr(root, "wkt");
+    char props_buf[8192];
+    const char *props = feature_props_of(root, props_buf, sizeof(props_buf));
+    if (!*wkt) {
+        cJSON_Delete(root);
+        return send_error(conn, 400, "缺少 wkt");
+    }
+    if (!name) name = "";
+    if (!fclass) fclass = "";
+
+    if (geo_lock_trywait(g_cfg.geo_wait) != 0) {
+        cJSON_Delete(root);
+        return send_error(conn, 503, "compute busy, retry later");
+    }
+    GEOSGeometry *g = NULL;
+    double minx, miny, maxx, maxy;
+    int bad = feature_bbox_from_wkt(wkt, &g, &minx, &miny, &maxx, &maxy);
+    if (g) { GEOSGeom_destroy(g); }
+    geo_lock_release();
+    if (bad) { cJSON_Delete(root); return send_error(conn, 400, "wkt 解析失败"); }
+
+    /* 注意：name/fclass/wkt/props 均指向 root 内部，须在 db 调用后再释放 root */
+    long id = 0;
+    int drc = db_feature_insert(name, fclass, wkt, minx, miny, maxx, maxy,
+                                props, &id);
+    cJSON_Delete(root);
+    if (drc != 0)
+        return send_error(conn, 503, "存储不可用（数据库连接失败）");
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "ok", 1);
+    cJSON_AddNumberToObject(o, "id", (double)id);
+    return send_cjson(conn, 200, o);
+}
+
+/* GET /api/geos/features?fclass=&q=&bbox=minx,miny,maxx,maxy&limit=&offset= */
+static enum MHD_Result handle_feature_list(struct MHD_Connection *conn)
+{
+    const char *fclass = MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "fclass");
+    const char *q = MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "q");
+    const char *bbox_s = MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "bbox");
+    const char *limit_s = MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "limit");
+    const char *offset_s = MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "offset");
+    double bbox[4];
+    const double *bboxp = NULL;
+    if (bbox_s && *bbox_s) {
+        if (sscanf(bbox_s, "%lf,%lf,%lf,%lf",
+                   &bbox[0], &bbox[1], &bbox[2], &bbox[3]) != 4)
+            return send_error(conn, 400, "bbox 需为 minx,miny,maxx,maxy");
+        bboxp = bbox;
+    }
+    int limit = limit_s && *limit_s ? atoi(limit_s) : 50;
+    int offset = offset_s && *offset_s ? atoi(offset_s) : 0;
+
+    GeoFeature *arr = NULL;
+    int n = 0;
+    long total = 0;
+    if (db_feature_list(fclass, q, bboxp, limit, offset, &arr, &n, &total) != 0)
+        return send_error(conn, 503, "存储不可用（数据库连接失败）");
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "ok", 1);
+    cJSON_AddNumberToObject(o, "total", (double)total);
+    cJSON *items = cJSON_AddArrayToObject(o, "features");
+    for (int i = 0; i < n; i++) {
+        cJSON_AddItemToArray(items, feature_to_json(&arr[i]));
+        db_feature_free(&arr[i]);
+    }
+    free(arr);
+    return send_cjson(conn, 200, o);
+}
+
+static enum MHD_Result handle_feature_get(struct MHD_Connection *conn, long id)
+{
+    GeoFeature f;
+    int rc = db_feature_get(id, &f);
+    if (rc == 1) return send_error(conn, 404, "feature not found");
+    if (rc != 0) return send_error(conn, 503, "存储不可用（数据库连接失败）");
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "ok", 1);
+    cJSON_AddItemToObject(o, "feature", feature_to_json(&f));
+    db_feature_free(&f);
+    return send_cjson(conn, 200, o);
+}
+
+/* PUT /api/geos/features/<id>  {name,fclass,wkt,properties}（wkt 必填，其余全量覆盖） */
+static enum MHD_Result handle_feature_update(struct MHD_Connection *conn,
+                                             long id, const char *body)
+{
+    cJSON *root = cJSON_Parse(body ? body : "");
+    if (!root) return send_error(conn, 400, "JSON 解析失败");
+    const char *name = jstr(root, "name");
+    const char *fclass = jstr(root, "fclass");
+    const char *wkt = jstr(root, "wkt");
+    char props_buf[8192];
+    const char *props = feature_props_of(root, props_buf, sizeof(props_buf));
+    if (!*wkt) {
+        cJSON_Delete(root);
+        return send_error(conn, 400, "缺少 wkt");
+    }
+    if (!name) name = "";
+    if (!fclass) fclass = "";
+
+    if (geo_lock_trywait(g_cfg.geo_wait) != 0) {
+        cJSON_Delete(root);
+        return send_error(conn, 503, "compute busy, retry later");
+    }
+    GEOSGeometry *g = NULL;
+    double minx, miny, maxx, maxy;
+    int bad = feature_bbox_from_wkt(wkt, &g, &minx, &miny, &maxx, &maxy);
+    if (g) { GEOSGeom_destroy(g); }
+    geo_lock_release();
+    if (bad) { cJSON_Delete(root); return send_error(conn, 400, "wkt 解析失败"); }
+
+    /* 注意：name/fclass/wkt/props 均指向 root 内部，须在 db 调用后再释放 root */
+    int rc = db_feature_update(id, name, fclass, wkt, minx, miny, maxx, maxy, props);
+    cJSON_Delete(root);
+    if (rc == 1) return send_error(conn, 404, "feature not found");
+    if (rc != 0) return send_error(conn, 503, "存储不可用（数据库连接失败）");
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "ok", 1);
+    return send_cjson(conn, 200, o);
+}
+
+static enum MHD_Result handle_feature_delete(struct MHD_Connection *conn, long id)
+{
+    int rc = db_feature_delete(id);
+    if (rc == 1) return send_error(conn, 404, "feature not found");
+    if (rc != 0) return send_error(conn, 503, "存储不可用（数据库连接失败）");
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "ok", 1);
+    return send_cjson(conn, 200, o);
+}
+
+/* 空间关系谓词分发表；未知关系返回 -1 */
+static int feature_rel_test(const char *rel,
+                            const GEOSGeometry *a, const GEOSGeometry *b)
+{
+    if (!strcmp(rel, "intersects")) return spatial_intersects(a, b);
+    if (!strcmp(rel, "disjoint"))   return spatial_disjoint(a, b);
+    if (!strcmp(rel, "contains"))   return spatial_contains(a, b);
+    if (!strcmp(rel, "within"))     return spatial_within(a, b);
+    if (!strcmp(rel, "touches"))    return spatial_touches(a, b);
+    if (!strcmp(rel, "crosses"))    return spatial_crosses(a, b);
+    if (!strcmp(rel, "overlaps"))   return spatial_overlaps(a, b);
+    if (!strcmp(rel, "equals"))     return spatial_equals(a, b);
+    if (!strcmp(rel, "covers"))     return spatial_covers(a, b);
+    if (!strcmp(rel, "covered_by")) return spatial_covered_by(a, b);
+    return -1;
+}
+
+/* POST /api/geos/features/query  {wkt, relation, fclass?} */
+static enum MHD_Result handle_feature_query(struct MHD_Connection *conn,
+                                            const char *body)
+{
+    cJSON *root = cJSON_Parse(body ? body : "");
+    if (!root) return send_error(conn, 400, "JSON 解析失败");
+    const char *wkt = jstr(root, "wkt");
+    const char *relation = jstr(root, "relation");
+    const char *fclass = jstr(root, "fclass");
+    if (!*wkt) { cJSON_Delete(root); return send_error(conn, 400, "缺少 wkt"); }
+    if (!*relation) { cJSON_Delete(root); return send_error(conn, 400, "缺少 relation"); }
+    if (!fclass || !*fclass) fclass = NULL;
+
+    if (geo_lock_trywait(g_cfg.geo_wait) != 0) {
+        cJSON_Delete(root);
+        return send_error(conn, 503, "compute busy, retry later");
+    }
+
+    GEOSGeometry *qg = NULL;
+    double minx, miny, maxx, maxy;
+    int bad = feature_bbox_from_wkt(wkt, &qg, &minx, &miny, &maxx, &maxy);
+    cJSON *resp = NULL;
+    int status = 200;
+    GeoFeature *arr = NULL;
+    int n = 0;
+    if (bad) {
+        resp = jerr(relation, "wkt 解析失败");
+        status = 400;
+        goto qout;
+    }
+
+    {
+        /* disjoint/equals 无法按相交包围盒粗筛，走全量 */
+        const double bbox[4] = { minx, miny, maxx, maxy };
+        int use_bbox = strcmp(relation, "disjoint") && strcmp(relation, "equals");
+        if (db_feature_list(fclass, NULL, use_bbox ? bbox : NULL,
+                            1000, 0, &arr, &n, NULL) != 0) {
+            resp = jerr(relation, "存储不可用（数据库连接失败）");
+            status = 503;
+            goto qout;
+        }
+    }
+
+    resp = cJSON_CreateObject();
+    cJSON_AddNumberToObject(resp, "ok", 1);
+    cJSON *items = cJSON_AddArrayToObject(resp, "features");
+    long hits = 0;
+    for (int i = 0; i < n; i++) {
+        GeometryResult gr = geometry_from_wkt(arr[i].wkt, DIM_2D);
+        if (gr.error_code != 0) continue;
+        int v = feature_rel_test(relation, qg, gr.geom);
+        GEOSGeom_destroy(gr.geom);
+        if (v == 1) {
+            cJSON_AddItemToArray(items, feature_to_json(&arr[i]));
+            hits++;
+        }
+    }
+    cJSON_AddNumberToObject(resp, "total", (double)hits);
+
+qout:
+    if (qg) GEOSGeom_destroy(qg);
+    if (arr) {
+        for (int i = 0; i < n; i++) db_feature_free(&arr[i]);
+        free(arr);
+    }
+    geo_lock_release();
+    cJSON_Delete(root);
+    if (!resp) { resp = jerr(relation, "internal error"); status = 500; }
+    return send_cjson(conn, status, resp);
+}
+
+
 /* ---------------- 主分发 ---------------- */
 static enum MHD_Result route(struct MHD_Connection *conn, const char *url,
                              const char *method, const char *body)
@@ -423,6 +929,21 @@ static enum MHD_Result route(struct MHD_Connection *conn, const char *url,
             return handle_submit(conn, body, "dem_merge");
         if (is_post && !strcmp(url, "/api/geos/geometry"))
             return handle_geometry(conn, body);
+        if (is_post && !strcmp(url, "/api/geos/features"))
+            return handle_feature_create(conn, body);
+        if (is_post && !strcmp(url, "/api/geos/features/query"))
+            return handle_feature_query(conn, body);
+        if (is_get && !strcmp(url, "/api/geos/features"))
+            return handle_feature_list(conn);
+        if (!strncmp(url, "/api/geos/features/", 19)) {
+            const char *tid = url + 19;
+            if (!*tid) return send_error(conn, 404, "unknown api");
+            long fid = atol(tid);
+            if (fid <= 0) return send_error(conn, 400, "bad feature id");
+            if (is_get) return handle_feature_get(conn, fid);
+            if (is_post || !strcmp(method, "PUT")) return handle_feature_update(conn, fid, body);
+            if (!strcmp(method, "DELETE")) return handle_feature_delete(conn, fid);
+        }
         if (is_get && !strncmp(url, "/api/geos/task/", 15)) {
             const char *tid = url + 15;
             const char *slash = strchr(tid, '/');

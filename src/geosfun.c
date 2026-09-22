@@ -1128,14 +1128,190 @@ double spatial_distance_2d(const GEOSGeometry *geom1, const GEOSGeometry *geom2)
  * @param geom2 第二个几何对象
  * @return double 3D距离值，错误返回-1.0
  */
+
+/* ---------------- 真 3D 辅助（GEOS 仅支持 2D 计算，Z 由顶点插补） ---------------- */
+
+/* 遍历几何全部顶点，找与 (px,py) 2D 距离最近顶点的 Z（无 Z 视为 0） */
+static int z_at_vertex_recurse(const GEOSGeometry *g, double px, double py,
+                               double *best_d2, double *best_z)
+{
+    int t = GEOSGeomTypeId(g);
+    if (t == GEOS_POINT || t == GEOS_LINESTRING || t == GEOS_LINEARRING) {
+        const GEOSCoordSequence *cs = GEOSGeom_getCoordSeq(g);
+        if (!cs) return 0;
+        unsigned int n = 0;
+        if (!GEOSCoordSeq_getSize(cs, &n)) return 0;
+        int hasz = (GEOSGeom_getCoordinateDimension(g) >= 3);
+        for (unsigned int i = 0; i < n; i++) {
+            double x, y, z = 0.0;
+            int ok = hasz ? GEOSCoordSeq_getXYZ(cs, i, &x, &y, &z)
+                          : GEOSCoordSeq_getXY(cs, i, &x, &y);
+            if (!ok) return 0;
+            double dx = x - px, dy = y - py, d2 = dx * dx + dy * dy;
+            if (d2 < *best_d2) { *best_d2 = d2; *best_z = z; }
+        }
+        return 1;
+    }
+    int n = GEOSGetNumGeometries(g);
+    for (int i = 0; i < n; i++) {
+        const GEOSGeometry *sub = GEOSGetGeometryN(g, i);
+        if (sub && !z_at_vertex_recurse(sub, px, py, best_d2, best_z)) return 0;
+    }
+    return 1;
+}
+
+static double geom_z_at(const GEOSGeometry *g, double px, double py)
+{
+    double best_d2 = 1e308, best_z = 0.0;
+    if (!z_at_vertex_recurse(g, px, py, &best_d2, &best_z)) return 0.0;
+    return best_z;
+}
+
+/* 线类型 3D 长度累加（Z 缺失按 0），集合类型递归 */
+static int length3d_recurse(const GEOSGeometry *g, double *acc)
+{
+    int t = GEOSGeomTypeId(g);
+    if (t == GEOS_LINESTRING || t == GEOS_LINEARRING) {
+        const GEOSCoordSequence *cs = GEOSGeom_getCoordSeq(g);
+        if (!cs) return 0;
+        unsigned int n = 0;
+        if (!GEOSCoordSeq_getSize(cs, &n)) return 0;
+        int hasz = (GEOSGeom_getCoordinateDimension(g) >= 3);
+        double px = 0, py = 0, pz = 0;
+        for (unsigned int i = 0; i < n; i++) {
+            double x, y, z = 0.0;
+            int ok = hasz ? GEOSCoordSeq_getXYZ(cs, i, &x, &y, &z)
+                          : GEOSCoordSeq_getXY(cs, i, &x, &y);
+            if (!ok) return 0;
+            if (i > 0) {
+                double dx = x - px, dy = y - py, dz = z - pz;
+                *acc += sqrt(dx * dx + dy * dy + dz * dz);
+            }
+            px = x; py = y; pz = z;
+        }
+        return 1;
+    }
+    int n = GEOSGetNumGeometries(g);
+    for (int i = 0; i < n; i++) {
+        const GEOSGeometry *sub = GEOSGetGeometryN(g, i);
+        if (sub && !length3d_recurse(sub, acc)) return 0;
+    }
+    return 1;
+}
+
+/* 仿射变换递归实现：逐顶点应用矩阵，保留类型与维度 */
+static GEOSGeometry *affine_apply(const GEOSGeometry *g, const AffineMatrix2D *mat)
+{
+    int t = GEOSGeomTypeId(g);
+
+    if (t == GEOS_POINT || t == GEOS_LINESTRING || t == GEOS_LINEARRING) {
+        const GEOSCoordSequence *src = GEOSGeom_getCoordSeq(g);
+        if (!src) return NULL;
+        unsigned int n = 0;
+        if (!GEOSCoordSeq_getSize(src, &n)) return NULL;
+        int hasz = (GEOSGeom_getCoordinateDimension(g) >= 3);
+        GEOSCoordSequence *cs = GEOSCoordSeq_create(n, hasz ? 3 : 2);
+        if (!cs) return NULL;
+        for (unsigned int i = 0; i < n; i++) {
+            double x, y, z = 0.0;
+            int ok = hasz ? GEOSCoordSeq_getXYZ(src, i, &x, &y, &z)
+                          : GEOSCoordSeq_getXY(src, i, &x, &y);
+            if (!ok) { GEOSCoordSeq_destroy(cs); return NULL; }
+            double nx = mat->m[0] * x + mat->m[1] * y + mat->m[4];
+            double ny = mat->m[2] * x + mat->m[3] * y + mat->m[5];
+            ok = hasz ? GEOSCoordSeq_setXYZ(cs, i, nx, ny, z)
+                      : GEOSCoordSeq_setXY(cs, i, nx, ny);
+            if (!ok) { GEOSCoordSeq_destroy(cs); return NULL; }
+        }
+        GEOSGeometry *out =
+            t == GEOS_POINT      ? GEOSGeom_createPoint(cs) :
+            t == GEOS_LINESTRING ? GEOSGeom_createLineString(cs) :
+                                   GEOSGeom_createLinearRing(cs);
+        if (!out) { GEOSCoordSeq_destroy(cs); return NULL; }
+        return out;
+    }
+
+    if (t == GEOS_POLYGON) {
+        const GEOSGeometry *ext = GEOSGetExteriorRing(g);
+        if (!ext) return NULL;
+        GEOSGeometry *ext2 = affine_apply(ext, mat);
+        if (!ext2) return NULL;
+        int nr = GEOSGetNumInteriorRings(g);
+        GEOSGeometry **holes = NULL;
+        if (nr > 0) {
+            holes = calloc((size_t)nr, sizeof(*holes));
+            if (!holes) { GEOSGeom_destroy(ext2); return NULL; }
+        }
+        for (int i = 0; i < nr; i++) {
+            const GEOSGeometry *hole = GEOSGetInteriorRingN(g, i);
+            GEOSGeometry *hole2 = hole ? affine_apply(hole, mat) : NULL;
+            if (!hole2) {
+                GEOSGeom_destroy(ext2);
+                for (int j = 0; j < i; j++) GEOSGeom_destroy(holes[j]);
+                free(holes);
+                return NULL;
+            }
+            holes[i] = hole2;
+        }
+        GEOSGeometry *out = GEOSGeom_createPolygon(ext2, holes, (unsigned int)nr);
+        if (!out) {
+            GEOSGeom_destroy(ext2);
+            if (holes) {
+                for (int j = 0; j < nr; j++) GEOSGeom_destroy(holes[j]);
+                free(holes);
+            }
+            return NULL;
+        }
+        free(holes);
+        return out;
+    }
+
+    if (t == GEOS_MULTIPOINT || t == GEOS_MULTILINESTRING || t == GEOS_MULTIPOLYGON ||
+        t == GEOS_GEOMETRYCOLLECTION) {
+        int n = GEOSGetNumGeometries(g);
+        GEOSGeometry **parts = n > 0 ? calloc((size_t)n, sizeof(*parts)) : NULL;
+        if (n > 0 && !parts) return NULL;
+        for (int i = 0; i < n; i++) {
+            const GEOSGeometry *sub = GEOSGetGeometryN(g, i);
+            GEOSGeometry *sub2 = sub ? affine_apply(sub, mat) : NULL;
+            if (!sub2) {
+                for (int j = 0; j < i; j++) GEOSGeom_destroy(parts[j]);
+                free(parts);
+                return NULL;
+            }
+            parts[i] = sub2;
+        }
+        GEOSGeometry *out = GEOSGeom_createCollection(t, parts, (unsigned int)n);
+        if (!out) {
+            if (parts) {
+                for (int j = 0; j < n; j++) GEOSGeom_destroy(parts[j]);
+                free(parts);
+            }
+            return NULL;
+        }
+        free(parts);
+        return out;
+    }
+
+    return NULL;
+}
+
 double spatial_distance_3d(const GEOSGeometry *geom1, const GEOSGeometry *geom2) {
     if (!geom1 || !geom2) return -1.0;
-    
-    double dist;
-    if (!GEOSDistance(geom1, geom2, &dist)) {
-        return -1.0;
-    }
-    return dist;
+
+    /* GEOSNearestPoints 为 2D 结果，Z 取各几何最近顶点高程（POINT 输入精确） */
+    GEOSCoordSequence *cs = GEOSNearestPoints(geom1, geom2);
+    if (!cs) return -1.0;
+    double x1, y1, x2, y2;
+    int ok = GEOSCoordSeq_getXY(cs, 0, &x1, &y1) &&
+             GEOSCoordSeq_getXY(cs, 1, &x2, &y2);
+    GEOSCoordSeq_destroy(cs);
+    if (!ok) return -1.0;
+
+    double z1 = geom_z_at(geom1, x1, y1);
+    double z2 = geom_z_at(geom2, x2, y2);
+    double dx = x2 - x1, dy = y2 - y1, dz = z2 - z1;
+    return sqrt(dx * dx + dy * dy + dz * dz);
 }
 
 /**
@@ -1169,14 +1345,16 @@ double spatial_hausdorff_distance(const GEOSGeometry *geom1,
  * @param densify_frac 密化分数
  * @return double Frechet距离，错误返回-1.0
  */
-double spatial_frechet_distance(const GEOSGeometry *geom1, 
+double spatial_frechet_distance(const GEOSGeometry *geom1,
                                const GEOSGeometry *geom2,
                                double densify_frac) {
     if (!geom1 || !geom2) return -1.0;
-    
+
     double dist;
-    int success = GEOSFrechetDistanceDensify(geom1, geom2, densify_frac, &dist);
-    
+    int success = (densify_frac > 0.0)
+        ? GEOSFrechetDistanceDensify(geom1, geom2, densify_frac, &dist)
+        : GEOSFrechetDistance(geom1, geom2, &dist);
+
     return success ? dist : -1.0;
 }
 
@@ -1223,50 +1401,70 @@ DistanceResult spatial_nearest_points_2d(const GEOSGeometry *geom1,
  * @param geom2 第二个几何对象
  * @return DistanceResult 包含3D距离和最近点坐标的结果
  */
-DistanceResult spatial_nearest_points_3d(const GEOSGeometry *geom1, 
+DistanceResult spatial_nearest_points_3d(const GEOSGeometry *geom1,
                                         const GEOSGeometry *geom2) {
     DistanceResult result = {0};
-    
+
     if (!geom1 || !geom2) {
         result.error_code = -1;
         strcpy(result.error_msg, "输入几何对象为空");
         return result;
     }
-    
-    // GEOS 3.8+ 支持3D最近点
+
+    /* GEOSNearestPoints 返回 2D 最近点对；Z 由最近顶点高程插补（POINT 输入精确） */
     GEOSCoordSequence *cs = GEOSNearestPoints(geom1, geom2);
     if (!cs) {
         result.error_code = -1;
         strcpy(result.error_msg, "计算最近点失败");
         return result;
     }
-    
-    unsigned int dims;
-    GEOSCoordSeq_getDimensions(cs, &dims);
-    
-    if (dims >= 3) {
-        GEOSCoordSeq_getXYZ(cs, 0, &result.x1, &result.y1, &result.z1);
-        GEOSCoordSeq_getXYZ(cs, 1, &result.x2, &result.y2, &result.z2);
-        
-        double dx = result.x2 - result.x1;
-        double dy = result.y2 - result.y1;
-        double dz = result.z2 - result.z1;
-        result.distance = sqrt(dx*dx + dy*dy + dz*dz);
-    } else {
-        // 退化为2D
-        GEOSCoordSeq_getXY(cs, 0, &result.x1, &result.y1);
-        GEOSCoordSeq_getXY(cs, 1, &result.x2, &result.y2);
-        result.z1 = result.z2 = 0.0;
-        
-        double dx = result.x2 - result.x1;
-        double dy = result.y2 - result.y1;
-        result.distance = sqrt(dx*dx + dy*dy);
-    }
-    
+    GEOSCoordSeq_getXY(cs, 0, &result.x1, &result.y1);
+    GEOSCoordSeq_getXY(cs, 1, &result.x2, &result.y2);
     GEOSCoordSeq_destroy(cs);
+
+    result.z1 = geom_z_at(geom1, result.x1, result.y1);
+    result.z2 = geom_z_at(geom2, result.x2, result.y2);
+    double dx = result.x2 - result.x1;
+    double dy = result.y2 - result.y1;
+    double dz = result.z2 - result.z1;
+    result.distance = sqrt(dx * dx + dy * dy + dz * dz);
     result.error_code = 0;
-    
+
     return result;
+}
+
+/**
+ * @brief 几何对象转 hex WKB 字符串
+ * @param geom 几何对象
+ * @return char* 大写十六进制 WKB（调用者 geos_free 释放），失败返回 NULL
+ */
+char* spatial_to_wkb_hex(const GEOSGeometry *geom) {
+    if (!geom) return NULL;
+
+    GEOSWKBWriter *writer = GEOSWKBWriter_create();
+    if (!writer) return NULL;
+
+    size_t size = 0;
+    unsigned char *buf = GEOSWKBWriter_write(writer, geom, &size);
+    GEOSWKBWriter_destroy(writer);
+    if (!buf || size == 0) {
+        if (buf) GEOSFree(buf);
+        return NULL;
+    }
+
+    char *hex = malloc((size_t)size * 2 + 1);
+    if (!hex) {
+        GEOSFree(buf);
+        return NULL;
+    }
+    static const char HEXC[] = "0123456789ABCDEF";
+    for (size_t i = 0; i < size; i++) {
+        hex[i * 2]     = HEXC[buf[i] >> 4];
+        hex[i * 2 + 1] = HEXC[buf[i] & 0x0F];
+    }
+    hex[size * 2] = '\0';
+    GEOSFree(buf);
+    return hex;
 }
 
 /**
@@ -1291,12 +1489,14 @@ double spatial_length_2d(const GEOSGeometry *geom) {
  */
 double spatial_length_3d(const GEOSGeometry *geom) {
     if (!geom) return -1.0;
-    
-    double len;
-    if (!GEOSLength(geom, &len)) {
-        return -1.0;
-    }
-    return len;
+
+    int t = GEOSGeomTypeId(geom);
+    if (t != GEOS_LINESTRING && t != GEOS_LINEARRING &&
+        t != GEOS_MULTILINESTRING && t != GEOS_GEOMETRYCOLLECTION)
+        return -1.0;   /* 非线类型不支持长度 */
+    double acc = 0.0;
+    if (!length3d_recurse(geom, &acc)) return -1.0;
+    return acc;
 }
 
 /**
@@ -1569,39 +1769,18 @@ AffineMatrix2D affine_scale_2d(double sx, double sy, double cx, double cy) {
  * @param mat 变换矩阵
  * @return GeometryResult 包含变换后几何对象的结果
  */
-GeometryResult spatial_affine_transform_2d(const GEOSGeometry *geom, 
+GeometryResult spatial_affine_transform_2d(const GEOSGeometry *geom,
                                           const AffineMatrix2D *mat) {
     if (!geom || !mat) {
         return create_result(NULL, -1, "参数无效");
     }
-    
-    GEOSGeometry *transformed = GEOSGeom_transformXY(geom, 
-        (GEOSTransformXYCallback)NULL, (void*)mat);
-    
-    // 由于GEOS没有直接提供矩阵变换API，我们手动实现
-    // 实际实现需要遍历坐标并应用矩阵乘法
-    
-    // 这里使用GEOS的affine变换(如果可用)或自定义实现
-    // 简化版本：使用GEOSGeom_transformXY(GEOS 3.12+)
-    
-    // 对于旧版本GEOS，需要手动实现：
-    CoordinateSequence *cs = geometry_get_coordinates(geom);
-    if (!cs) {
-        return create_result(NULL, -1, "获取坐标失败");
+
+    /* 递归遍历几何逐顶点应用矩阵，保留类型/维度（Z 分量不参与矩阵） */
+    GEOSGeometry *out = affine_apply(geom, mat);
+    if (!out) {
+        return create_result(NULL, -1, "仿射变换失败");
     }
-    
-    for (unsigned int i = 0; i < cs->size; i++) {
-        double x = cs->x[i];
-        double y = cs->y[i];
-        
-        cs->x[i] = mat->m[0]*x + mat->m[1]*y + mat->m[4];
-        cs->y[i] = mat->m[2]*x + mat->m[3]*y + mat->m[5];
-    }
-    
-    GeometryResult result = geometry_create_from_coordinates(cs,GEOSGeomTypeId(geom));
-    coordinate_sequence_free(cs);
-    
-    return result;
+    return create_result(out, 0, NULL);
 }
 
 /**
