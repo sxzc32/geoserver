@@ -1321,8 +1321,40 @@ double spatial_area_2d(const GEOSGeometry *geom) {
  */
 double spatial_perimeter_2d(const GEOSGeometry *geom) {
     if (!geom) return -1.0;
-    
+
+    /* GEOSGeomGetLength 仅支持线几何。运行库未导出 GEOSGeom_perimeter(3.10+)，
+       故手动实现标准周长语义：Polygon=外环+内环，集合类型递归求和，线返回其长度 */
+    int t = GEOSGeomTypeId(geom);
     double len;
+
+    if (t == GEOS_POLYGON) {
+        double total;
+        const GEOSGeometry *ext = GEOSGetExteriorRing(geom);
+        int n, i;
+        if (!ext || !GEOSGeomGetLength(ext, &len)) return -1.0;
+        total = len;
+        n = GEOSGetNumInteriorRings(geom);
+        for (i = 0; i < n; i++) {
+            const GEOSGeometry *hole = GEOSGetInteriorRingN(geom, i);
+            if (!hole || !GEOSGeomGetLength(hole, &len)) return -1.0;
+            total += len;
+        }
+        return total;
+    }
+
+    if (t == GEOS_MULTIPOLYGON || t == GEOS_GEOMETRYCOLLECTION) {
+        int n = GEOSGetNumGeometries(geom);
+        double total = 0.0;
+        int i;
+        for (i = 0; i < n; i++) {
+            double sub = spatial_perimeter_2d(GEOSGetGeometryN(geom, i));
+            if (sub < 0) return -1.0;
+            total += sub;
+        }
+        return total;
+    }
+
+    /* 线性/点类型：周长即其长度 */
     if (!GEOSGeomGetLength(geom, &len)) {
         return -1.0;
     }

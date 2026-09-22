@@ -20,9 +20,16 @@ geo '{"op":"length","wkt":"LINESTRING(0 0,3 4)"}'
 check "length=5" 5 "$(jsonget "['value']")"
 
 geo '{"op":"perimeter","wkt":"POLYGON((0 0,4 0,4 4,0 4,0 0))"}'
-# KNOWN-ISSUE: 服务端 spatial_perimeter_2d 用 GEOSGeomGetLength（仅支持线几何），对 Polygon 返回 -1；
-# 正确语义应为 16。此处按当前行为断言"返回数值"，服务端修复后应改回 check "perimeter=16" 16。
-check "perimeter 返回数值" 1 "$(jsonget "['value']" | grep -Eq '^-?[0-9]+(\.[0-9]+)?$' && echo 1 || echo 0)"
+check "perimeter=16" 16 "$(jsonget "['value']")"
+
+geo '{"op":"perimeter","wkt":"POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,4 2,4 4,2 4,2 2))"}'
+check "带内环 perimeter=24+8=32" 32 "$(jsonget "['value']")"
+
+geo '{"op":"perimeter","wkt":"MULTIPOLYGON(((0 0,1 0,1 1,0 1,0 0)),((5 5,8 5,8 8,5 8,5 5)))"}'
+check "multipolygon perimeter=4+12=16" 16 "$(jsonget "['value']")"
+
+geo '{"op":"perimeter","wkt":"LINESTRING(0 0,3 4)"}'
+check "线 perimeter=5" 5 "$(jsonget "['value']")"
 
 echo "== 构造 =="
 geo '{"op":"buffer","wkt":"POINT(0 0)","distance":1,"quadsegs":8}'
