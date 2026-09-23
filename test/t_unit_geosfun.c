@@ -265,8 +265,68 @@ static void test_others(void)
     OK("hausdorff 密化=2", NEAR(spatial_hausdorff_distance(a, b, 0.5), 2.0));
     GEOSGeom_destroy(a); GEOSGeom_destroy(b);
 
+    /* 轨迹差异：整体偏离（ hausdorff 不考虑走向顺序） */
+    a = G("LINESTRING (0 0, 10 0)");
+    b = G("LINESTRING (0 0, 5 5, 10 0)");
+    OK("轨迹偏离弧 hausdorff=5", NEAR(spatial_hausdorff_distance(a, b, 0.0), 5.0));
+    OK("轨迹偏离弧 frechet=√50", NEAR(spatial_frechet_distance(a, b, 0.0), 7.0710678118654755));
+    GEOSGeom_destroy(a); GEOSGeom_destroy(b);
+
+    /* 走向顺序语义：反向轨迹 hausdorff=0（点集相同）但 frechet=10（顺序敏感） */
+    a = G("LINESTRING (0 0, 10 0)");
+    b = G("LINESTRING (10 0, 0 0)");
+    OK("反向轨迹 hausdorff=0", NEAR(spatial_hausdorff_distance(a, b, 0.0), 0.0));
+    OK("反向轨迹 frechet=10", NEAR(spatial_frechet_distance(a, b, 0.0), 10.0));
+    GEOSGeom_destroy(a); GEOSGeom_destroy(b);
+
     a = G("POLYGON ((0 0, 6 0, 6 6, 0 6, 0 0), (2 2, 4 2, 4 4, 2 4, 2 2))");
     OK("带内环周长=32", NEAR(spatial_perimeter_2d(a), 32.0));
+    GEOSGeom_destroy(a);
+}
+
+static void test_measure_2d(void)
+{
+    printf("== 2D 距离/最近点/长度/面积/周长 ==\n");
+    GEOSGeometry *a = G("POINT (0 0)");
+    GEOSGeometry *b = G("POINT (3 4)");
+    OK("2D 点对距离=5", NEAR(spatial_distance_2d(a, b), 5.0));
+    OK("2D 距离对称性", NEAR(spatial_distance_2d(b, a), 5.0));
+    OK("2D 距离空指针=-1", spatial_distance_2d(NULL, b) < 0);
+    GEOSGeom_destroy(a); GEOSGeom_destroy(b);
+
+    /* 最近点对：点到线段垂足落在线端 */
+    a = G("POINT (10 10)");
+    b = G("LINESTRING (0 0, 10 0)");
+    DistanceResult r = spatial_nearest_points_2d(a, b);
+    OK("线-点最近点对距离=10", r.error_code == 0 && NEAR(r.distance, 10.0));
+    OK("最近点对坐标命中 (10,0)", NEAR(r.x2, 10.0) && NEAR(r.y2, 0.0));
+    r = spatial_nearest_points_2d(a, NULL);
+    OK("最近点对空指针报错", r.error_code != 0);
+    GEOSGeom_destroy(a); GEOSGeom_destroy(b);
+
+    /* nearest_3d 线-点 Z：垂足取线上 Z */
+    a = G("LINESTRING Z (0 0 0, 3 4 12)");
+    b = G("POINT Z (3 4 19)");
+    r = spatial_nearest_points_3d(a, b);
+    OK("3D 线-点最近距离=7", r.error_code == 0 && NEAR(r.distance, 7.0));
+    OK("3D 最近点取线上 Z=12", NEAR(r.z1, 12.0));
+    GEOSGeom_destroy(a); GEOSGeom_destroy(b);
+
+    a = G("LINESTRING (0 0, 3 4, 3 10)");
+    OK("2D 折线长度=11", NEAR(spatial_length_2d(a), 11.0));
+    OK("线周长=长度 11", NEAR(spatial_perimeter_2d(a), 11.0));
+    OK("线面积=0", NEAR(spatial_area_2d(a), 0.0));
+    OK("长度空指针=-1", spatial_length_2d(NULL) < 0);
+    GEOSGeom_destroy(a);
+
+    a = G("POLYGON ((0 0, 6 0, 6 6, 0 6, 0 0), (2 2, 4 2, 4 4, 2 4, 2 2))");
+    OK("带内环面积=32", NEAR(spatial_area_2d(a), 32.0));
+    OK("带内环周长=32", NEAR(spatial_perimeter_2d(a), 32.0));
+    GEOSGeom_destroy(a);
+
+    a = G("MULTIPOLYGON (((0 0, 1 0, 1 1, 0 1, 0 0)), ((0 0, 2 0, 2 2, 0 2, 0 0)))");
+    OK("MultiPolygon 面积求和=5", NEAR(spatial_area_2d(a), 5.0));
+    OK("MultiPolygon 周长求和=12", NEAR(spatial_perimeter_2d(a), 12.0));
     GEOSGeom_destroy(a);
 }
 
@@ -283,6 +343,7 @@ int main(void)
     test_affine();
     test_wkb();
     test_others();
+    test_measure_2d();
     geos_cleanup();
 
     printf("----\n");
