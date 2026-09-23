@@ -54,6 +54,18 @@ static void test_distance_3d(void)
     OK("线-点最近处取 Z，距离=7", NEAR(spatial_distance_3d(a, b), 7.0));
     OK("空指针返回 -1", spatial_distance_3d(NULL, b) < 0);
     GEOSGeom_destroy(a); GEOSGeom_destroy(b);
+
+    /* 线段中点 Z 插值（旧实现取最近顶点 Z 会得 92） */
+    a = G("LINESTRING Z (0 0 0, 8 0 8)");
+    b = G("POINT Z (5 0 100)");
+    OK("线段中点 Z 插值，距离=95", NEAR(spatial_distance_3d(a, b), 95.0));
+    GEOSGeom_destroy(a); GEOSGeom_destroy(b);
+
+    /* 面边界中点 Z 插值：最近点 (5,0) 落在底边 (0 0 0)-(10 0 10) 上 z=5 */
+    a = G("POLYGON Z ((0 0 0, 10 0 10, 10 10 10, 0 10 0, 0 0 0))");
+    b = G("POINT Z (5 -5 20)");
+    OK("面边界中点 Z 插值，距离=√250", NEAR(spatial_distance_3d(a, b), 15.811388300841896));
+    GEOSGeom_destroy(a); GEOSGeom_destroy(b);
 }
 
 static void test_length_3d(void)
@@ -95,6 +107,42 @@ static void test_nearest_3d(void)
     OK("2D 点对距离=5", r.error_code == 0 && NEAR(r.distance, 5.0));
     OK("2D 输出 z=0", NEAR(r.z1, 0.0) && NEAR(r.z2, 0.0));
     GEOSGeom_destroy(a); GEOSGeom_destroy(b);
+
+    /* 垂足 Z 按线段插值：垂足 (5,0) 在 (0 0 0)-(8 0 8) 上 z=5 */
+    a = G("LINESTRING Z (0 0 0, 8 0 8)");
+    b = G("POINT Z (5 3 4)");
+    r = spatial_nearest_points_3d(a, b);
+    OK("垂足 Z 插值 z1=5", r.error_code == 0 && NEAR(r.z1, 5.0));
+    OK("插值后距离=√10", NEAR(r.distance, 3.1622776601683795));
+    GEOSGeom_destroy(a); GEOSGeom_destroy(b);
+}
+
+static void test_skeleton(void)
+{
+    printf("== spatial_skeleton ==\n");
+    /* T 形面：横杠 10x2 + 竖杆 2x6，验证剪枝平滑后仍有骨架 */
+    GEOSGeometry *g = G("POLYGON ((0 0, 10 0, 10 2, 6 2, 6 8, 4 8, 4 2, 0 2, 0 0))");
+    GeometryResult r = spatial_skeleton(g, 0.0);
+    OK("T 形面骨架生成成功", r.error_code == 0 && r.geom != NULL);
+    if (r.geom) {
+        int t = GEOSGeomTypeId(r.geom);
+        OK("结果为线类型", t == GEOS_LINESTRING || t == GEOS_MULTILINESTRING);
+        double l1 = spatial_length_2d(r.geom);
+        OK("骨架非空", l1 > 0.0);
+
+        /* tolerance 极小 = 基本不剪枝；剪枝版总长不大于未剪枝版 */
+        GeometryResult raw = spatial_skeleton(g, 1e-9);
+        OK("未剪枝版本成功", raw.error_code == 0 && raw.geom != NULL);
+        if (raw.geom) {
+            OK("剪枝后总长 <= 未剪枝",
+               spatial_length_2d(raw.geom) >= l1 - 1e-9);
+            GEOSGeom_destroy(raw.geom);
+        }
+        GEOSGeom_destroy(r.geom);
+    }
+    GEOSGeom_destroy(g);
+
+    OK("空输入报错", spatial_skeleton(NULL, 0.0).error_code != 0);
 }
 
 static void test_affine(void)
@@ -344,6 +392,7 @@ int main(void)
     test_wkb();
     test_others();
     test_measure_2d();
+    test_skeleton();
     geos_cleanup();
 
     printf("----\n");

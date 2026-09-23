@@ -1050,12 +1050,14 @@ GeometryResult spatial_extract_unique_points(const GEOSGeometry *geom);
  * @ingroup processing
  * @brief 计算骨架线(Medial Axis)
  * @details 计算多边形的骨架线/中轴线，可用于中心线提取
- * 
+ *
  * @param[in] geom 输入多边形
- * @param[in] tolerance 容差值
- * 
+ * @param[in] tolerance 容差值（>0 时同时作为悬挂短枝剪枝阈值；0 用内置默认：
+ *            输入面包围盒对角线的 2%）
+ *
  * @return GeometryResult 包含骨架线结果
- * @note 使用 Voronoi 图近似实现，结果可能包含多余分支
+ * @note Voronoi 图近似 + 剪枝平滑：去除悬挂短枝并合并共线段后输出，
+ *       不保证严格中轴（复杂多分支面可能仍有残留分支）
  */
 GeometryResult spatial_skeleton(const GEOSGeometry *geom, double tolerance);
 

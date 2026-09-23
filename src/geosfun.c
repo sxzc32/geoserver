@@ -1129,33 +1129,69 @@ double spatial_distance_2d(const GEOSGeometry *geom1, const GEOSGeometry *geom2)
  * @return double 3D距离值，错误返回-1.0
  */
 
-/* ---------------- 真 3D 辅助（GEOS 仅支持 2D 计算，Z 由顶点插补） ---------------- */
+/* ---------------- 真 3D 辅助（GEOS 仅支持 2D 计算，Z 按最近线段插值） ---------------- */
 
-/* 遍历几何全部顶点，找与 (px,py) 2D 距离最近顶点的 Z（无 Z 视为 0） */
-static int z_at_vertex_recurse(const GEOSGeometry *g, double px, double py,
-                               double *best_d2, double *best_z)
+/* 在 (px,py) 附近取 Z：对线/面边界按 2D 投影找到所在线段并线性插值高程
+ * （POINT 输入直接取自身 Z；无 Z 视为 0）。
+ * 相比"取最近顶点 Z"，线/面输入的 3D 距离不再因最近点偏离顶点而偏大。 */
+static int z_interp_recurse(const GEOSGeometry *g, double px, double py,
+                            double *best_d2, double *best_z)
 {
     int t = GEOSGeomTypeId(g);
-    if (t == GEOS_POINT || t == GEOS_LINESTRING || t == GEOS_LINEARRING) {
+    if (t == GEOS_POINT) {
+        const GEOSCoordSequence *cs = GEOSGeom_getCoordSeq(g);
+        if (!cs) return 0;
+        double x, y, z = 0.0;
+        int hasz = (GEOSGeom_getCoordinateDimension(g) >= 3);
+        int ok = hasz ? GEOSCoordSeq_getXYZ(cs, 0, &x, &y, &z)
+                      : GEOSCoordSeq_getXY(cs, 0, &x, &y);
+        if (!ok) return 0;
+        double dx = x - px, dy = y - py, d2 = dx * dx + dy * dy;
+        if (d2 < *best_d2) { *best_d2 = d2; *best_z = z; }
+        return 1;
+    }
+    if (t == GEOS_LINESTRING || t == GEOS_LINEARRING) {
         const GEOSCoordSequence *cs = GEOSGeom_getCoordSeq(g);
         if (!cs) return 0;
         unsigned int n = 0;
         if (!GEOSCoordSeq_getSize(cs, &n)) return 0;
         int hasz = (GEOSGeom_getCoordinateDimension(g) >= 3);
+        double x0 = 0, y0 = 0, z0 = 0;
         for (unsigned int i = 0; i < n; i++) {
             double x, y, z = 0.0;
             int ok = hasz ? GEOSCoordSeq_getXYZ(cs, i, &x, &y, &z)
                           : GEOSCoordSeq_getXY(cs, i, &x, &y);
             if (!ok) return 0;
-            double dx = x - px, dy = y - py, d2 = dx * dx + dy * dy;
-            if (d2 < *best_d2) { *best_d2 = d2; *best_z = z; }
+            if (i > 0) {
+                double dx = x - x0, dy = y - y0, l2 = dx * dx + dy * dy;
+                double s = l2 > 0 ? ((px - x0) * dx + (py - y0) * dy) / l2 : 0.0;
+                if (s < 0.0) s = 0.0;
+                if (s > 1.0) s = 1.0;
+                double qx = x0 + s * dx, qy = y0 + s * dy;
+                double ex = px - qx, ey = py - qy, d2 = ex * ex + ey * ey;
+                if (d2 < *best_d2) {
+                    *best_d2 = d2;
+                    *best_z = z0 + s * (z - z0);
+                }
+            }
+            x0 = x; y0 = y; z0 = z;
+        }
+        return 1;
+    }
+    if (t == GEOS_POLYGON) {
+        const GEOSGeometry *ext = GEOSGetExteriorRing(g);
+        if (ext && !z_interp_recurse(ext, px, py, best_d2, best_z)) return 0;
+        int nr = GEOSGetNumInteriorRings(g);
+        for (int i = 0; i < nr; i++) {
+            const GEOSGeometry *hole = GEOSGetInteriorRingN(g, i);
+            if (hole && !z_interp_recurse(hole, px, py, best_d2, best_z)) return 0;
         }
         return 1;
     }
     int n = GEOSGetNumGeometries(g);
     for (int i = 0; i < n; i++) {
         const GEOSGeometry *sub = GEOSGetGeometryN(g, i);
-        if (sub && !z_at_vertex_recurse(sub, px, py, best_d2, best_z)) return 0;
+        if (sub && !z_interp_recurse(sub, px, py, best_d2, best_z)) return 0;
     }
     return 1;
 }
@@ -1163,7 +1199,7 @@ static int z_at_vertex_recurse(const GEOSGeometry *g, double px, double py,
 static double geom_z_at(const GEOSGeometry *g, double px, double py)
 {
     double best_d2 = 1e308, best_z = 0.0;
-    if (!z_at_vertex_recurse(g, px, py, &best_d2, &best_z)) return 0.0;
+    if (!z_interp_recurse(g, px, py, &best_d2, &best_z)) return 0.0;
     return best_z;
 }
 
@@ -1299,7 +1335,7 @@ static GEOSGeometry *affine_apply(const GEOSGeometry *g, const AffineMatrix2D *m
 double spatial_distance_3d(const GEOSGeometry *geom1, const GEOSGeometry *geom2) {
     if (!geom1 || !geom2) return -1.0;
 
-    /* GEOSNearestPoints 为 2D 结果，Z 取各几何最近顶点高程（POINT 输入精确） */
+    /* GEOSNearestPoints 为 2D 结果，Z 按最近点所在线段插值（POINT 输入精确） */
     GEOSCoordSequence *cs = GEOSNearestPoints(geom1, geom2);
     if (!cs) return -1.0;
     double x1, y1, x2, y2;
@@ -1411,7 +1447,7 @@ DistanceResult spatial_nearest_points_3d(const GEOSGeometry *geom1,
         return result;
     }
 
-    /* GEOSNearestPoints 返回 2D 最近点对；Z 由最近顶点高程插补（POINT 输入精确） */
+    /* GEOSNearestPoints 返回 2D 最近点对；Z 按最近点所在线段插值（POINT 输入精确） */
     GEOSCoordSequence *cs = GEOSNearestPoints(geom1, geom2);
     if (!cs) {
         result.error_code = -1;
@@ -1714,33 +1750,210 @@ GeometryResult spatial_extract_unique_points(const GEOSGeometry *geom) {
     return create_result(points, 0, NULL);
 }
 
+/* ---------------- 骨架线剪枝（Voronoi 近似结果的后处理） ---------------- */
+
+typedef struct { double x, y; } SkelNode;
+typedef struct { int a, b; double len; int alive; } SkelEdge;
+
+/* 按坐标（1e-7 网格量化）查找/创建节点下标 */
+static int skel_node(SkelNode **nodes, int *nn, int *cap, double x, double y)
+{
+    long long kx = llround(x * 1e7), ky = llround(y * 1e7);
+    for (int i = 0; i < *nn; i++) {
+        if (llround((*nodes)[i].x * 1e7) == kx && llround((*nodes)[i].y * 1e7) == ky)
+            return i;
+    }
+    if (*nn >= *cap) {
+        int ncap2 = *cap ? *cap * 2 : 64;
+        SkelNode *p = realloc(*nodes, (size_t)ncap2 * sizeof(SkelNode));
+        if (!p) return -1;
+        *nodes = p; *cap = ncap2;
+    }
+    (*nodes)[*nn].x = x; (*nodes)[*nn].y = y;
+    return (*nn)++;
+}
+
+static int skel_push_edge(SkelEdge **edges, int *ne, int *cap,
+                          int a, int b, const SkelNode *nodes)
+{
+    if (*ne >= *cap) {
+        int ncap2 = *cap ? *cap * 2 : 64;
+        SkelEdge *p = realloc(*edges, (size_t)ncap2 * sizeof(SkelEdge));
+        if (!p) return 0;
+        *edges = p; *cap = ncap2;
+    }
+    double dx = nodes[b].x - nodes[a].x, dy = nodes[b].y - nodes[a].y;
+    (*edges)[*ne].a = a;
+    (*edges)[*ne].b = b;
+    (*edges)[*ne].len = sqrt(dx * dx + dy * dy);
+    (*edges)[*ne].alive = 1;
+    (*ne)++;
+    return 1;
+}
+
+/* 递归展开线状集合，把每条线段的相邻顶点对登记为图的节点/边 */
+static int skel_collect(const GEOSGeometry *g, SkelNode **nodes, int *nn, int *ncap,
+                        SkelEdge **edges, int *ne, int *ecap)
+{
+    int t = GEOSGeomTypeId(g);
+    if (t == GEOS_LINESTRING || t == GEOS_LINEARRING) {
+        const GEOSCoordSequence *cs = GEOSGeom_getCoordSeq(g);
+        if (!cs) return 0;
+        unsigned int n = 0;
+        if (!GEOSCoordSeq_getSize(cs, &n)) return 0;
+        int prev = -1;
+        for (unsigned int i = 0; i < n; i++) {
+            double x, y;
+            if (!GEOSCoordSeq_getXY(cs, i, &x, &y)) return 0;
+            int cur = skel_node(nodes, nn, ncap, x, y);
+            if (cur < 0) return 0;
+            if (prev >= 0 && prev != cur &&
+                !skel_push_edge(edges, ne, ecap, prev, cur, *nodes)) return 0;
+            prev = cur;
+        }
+        return 1;
+    }
+    int n = GEOSGetNumGeometries(g);
+    for (int i = 0; i < n; i++) {
+        const GEOSGeometry *sub = GEOSGetGeometryN(g, i);
+        if (sub && !skel_collect(sub, nodes, nn, ncap, edges, ne, ecap)) return 0;
+    }
+    return 1;
+}
+
+/* 迭代去除悬挂短枝：反复删除"存在度 1 端点且长度 < 阈值"的边，
+ * 直到稳定（长枝主干与交叉处长边保留，交叉处毛刺被清除） */
+static void skel_prune(SkelEdge *edges, int ne, const SkelNode *nodes,
+                       int nn, double thresh)
+{
+    if (thresh <= 0.0 || ne == 0 || nn == 0) return;
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        int *deg = calloc((size_t)nn, sizeof(int));
+        if (!deg) return;
+        for (int i = 0; i < ne; i++)
+            if (edges[i].alive) { deg[edges[i].a]++; deg[edges[i].b]++; }
+        for (int i = 0; i < ne; i++) {
+            if (!edges[i].alive || edges[i].len >= thresh) continue;
+            int leaf = deg[edges[i].a] == 1 ? edges[i].a
+                     : deg[edges[i].b] == 1 ? edges[i].b : -1;
+            if (leaf >= 0) { edges[i].alive = 0; changed = 1; }
+        }
+        free(deg);
+    }
+}
+
+/* 幸存边重建为 MultiLineString 后 GEOSLineMerge 合并共线段，全空返回 NULL */
+static GEOSGeometry *skel_rebuild(const SkelEdge *edges, int ne,
+                                  const SkelNode *nodes)
+{
+    int kept = 0;
+    for (int i = 0; i < ne; i++)
+        if (edges[i].alive) kept++;
+    if (kept == 0) return NULL;
+    GEOSGeometry **parts = calloc((size_t)kept, sizeof(GEOSGeometry *));
+    if (!parts) return NULL;
+    int k = 0, bad = 0;
+    for (int i = 0; i < ne && !bad; i++) {
+        if (!edges[i].alive) continue;
+        GEOSCoordSequence *cs = GEOSCoordSeq_create(2, 2);
+        if (!cs || !GEOSCoordSeq_setXY(cs, 0, nodes[edges[i].a].x, nodes[edges[i].a].y) ||
+            !GEOSCoordSeq_setXY(cs, 1, nodes[edges[i].b].x, nodes[edges[i].b].y)) {
+            if (cs) GEOSCoordSeq_destroy(cs);
+            bad = 1;
+            break;
+        }
+        parts[k] = GEOSGeom_createLineString(cs);
+        if (!parts[k]) { bad = 1; break; }
+        k++;
+    }
+    GEOSGeometry *out = NULL;
+    if (!bad) {
+        GEOSGeometry *ml = GEOSGeom_createCollection(GEOS_MULTILINESTRING,
+                                                     parts, (unsigned int)kept);
+        if (ml) {
+            out = GEOSLineMerge(ml);
+            GEOSGeom_destroy(ml);
+        } else {
+            bad = 1;
+        }
+    }
+    if (bad) {
+        for (int i = 0; i < k; i++) GEOSGeom_destroy(parts[i]);
+        return NULL;
+    }
+    free(parts);
+    return out;
+}
+
+/* 对 Voronoi 近似骨架做剪枝平滑：去悬挂短枝 + 合并共线段。
+ * 失败或剪空时返回 NULL（调用方退回未剪枝结果）。 */
+static GEOSGeometry *skeleton_prune(const GEOSGeometry *geom, double thresh)
+{
+    SkelNode *nodes = NULL;
+    SkelEdge *edges = NULL;
+    int nn = 0, ncap = 0, ne = 0, ecap = 0;
+    GEOSGeometry *out = NULL;
+    if (skel_collect(geom, &nodes, &nn, &ncap, &edges, &ne, &ecap)) {
+        skel_prune(edges, ne, nodes, nn, thresh);
+        out = skel_rebuild(edges, ne, nodes);
+    }
+    free(nodes);
+    free(edges);
+    return out;
+}
+
+/* 剪枝阈值：显式 tolerance > 0 直接采用；否则默认取输入面包围盒对角线的
+ * 2%（经验值：只清除交叉处/顶点簇生成的毛刺，不动主干长枝） */
+static double skeleton_prune_threshold(const GEOSGeometry *geom, double tolerance)
+{
+    if (tolerance > 0.0) return tolerance;
+    double xmin = 0, xmax = 0, ymin = 0, ymax = 0;
+    if (GEOSGeom_getXMin(geom, &xmin) && GEOSGeom_getXMax(geom, &xmax) &&
+        GEOSGeom_getYMin(geom, &ymin) && GEOSGeom_getYMax(geom, &ymax)) {
+        double dx = xmax - xmin, dy = ymax - ymin;
+        return 0.02 * sqrt(dx * dx + dy * dy);
+    }
+    return 0.0;
+}
+
 /**
  * @brief 计算几何对象的骨架线(Medial Axis/Straight Skeleton)
  * @param geom 输入几何对象(多边形)
- * @param tolerance 容差
+ * @param tolerance 容差(>0 时同时作为悬挂短枝剪枝阈值；0 用内置默认)
  * @return GeometryResult 包含骨架线的结果
  */
 GeometryResult spatial_skeleton(const GEOSGeometry *geom, double tolerance) {
     if (!geom) {
         return create_result(NULL, -1, "输入几何对象为空");
     }
-    
+
     // 使用Voronoi图近似骨架线
     GeometryResult points = spatial_extract_unique_points(geom);
     if (points.error_code != 0) {
         return points;
     }
-    
+
     GeometryResult voronoi = spatial_voronoi_diagram(points.geom, tolerance, 1, geom);
     GEOSGeom_destroy(points.geom);
-    
-    // 裁剪到多边形内部
+
+    // 裁剪到多边形内部，再剪枝平滑（去悬挂短枝 + 合并共线段）
     if (voronoi.error_code == 0) {
         GeometryResult inter = spatial_intersection(voronoi.geom, geom);
         GEOSGeom_destroy(voronoi.geom);
+        if (inter.error_code == 0 && inter.geom) {
+            GEOSGeometry *pruned = skeleton_prune(
+                inter.geom, skeleton_prune_threshold(geom, tolerance));
+            if (pruned) {
+                GEOSGeom_destroy(inter.geom);
+                return create_result(pruned, 0, NULL);
+            }
+            /* 剪枝异常时退回未剪枝结果 */
+        }
         return inter;
     }
-    
+
     return voronoi;
 }
 

@@ -124,6 +124,12 @@ int main(void)
 
     geo("{\"op\":\"skeleton\",\"wkt\":\"POLYGON((0 0,10 0,10 4,0 4,0 0))\"}");
     check_code("skeleton 返回 200", 200);
+    check_contains("skeleton 输出线类型", "LINESTRING");
+
+    /* 剪枝平滑：T 形面 + 显式剪枝阈值，仍输出线状骨架 */
+    geo("{\"op\":\"skeleton\",\"wkt\":\"POLYGON((0 0,10 0,10 2,6 2,6 8,4 8,4 2,0 2,0 0))\",\"tolerance\":0.2}");
+    check_code("skeleton T 形返回 200", 200);
+    check_contains("skeleton T 形输出线类型", "LINESTRING");
 
     printf("== 扩展处理 ==\n");
     geo("{\"op\":\"densify\",\"wkt\":\"LINESTRING(0 0,10 0)\",\"tolerance\":2}");
