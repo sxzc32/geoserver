@@ -124,9 +124,23 @@ static const char *FEATURES_SCHEMA_SQL =
     "CREATE INDEX IF NOT EXISTS geos_features_fclass_idx"
     "  ON geos_features (fclass);";
 
+static int g_features_ready = 0;
+
 /* 持锁状态下确保连接可用（断线自动重连并重建任务表） */
 static int ensure_conn_locked(void)
 {
+    /* 旧连接可能已失效（PG 重启/网络中断）：先探活，坏连接丢弃重连 */
+    if (g_conn) {
+        PGresult *ping = PQexec(g_conn, "SELECT 1");
+        if (!ping || PQresultStatus(ping) != PGRES_TUPLES_OK) {
+            PQclear(ping);
+            PQfinish(g_conn);
+            g_conn = NULL;
+            g_features_ready = 0; /* 新连接上需重建 features 表 */
+        } else {
+            PQclear(ping);
+        }
+    }
     if (g_conn) return 0;
     g_conn = PQconnectdb(g_conninfo);
     if (PQstatus(g_conn) != CONNECTION_OK) {
@@ -147,8 +161,6 @@ static int ensure_conn_locked(void)
     PQclear(r);
     return 0;
 }
-
-static int g_features_ready = 0;
 
 /* 持锁状态下确保连接 + features 表就绪（CRUD 强制可用，失败直接报错） */
 static int features_ensure_locked(void)
