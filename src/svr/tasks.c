@@ -275,7 +275,7 @@ static void run_integrate(GeoTask *t, const char *params_json)
             snprintf(msg, sizeof(msg), "缺少 spatial_path/tiff_path 参数");
         } else {
             char out[600];
-            snprintf(out, sizeof(out), "%s/integrated.png", t->out_dir);
+            snprintf(out, sizeof(out), "%s/integrated.tif", t->out_dir);
             integration_result_t r;
             memset(&r, 0, sizeof(r));
 
