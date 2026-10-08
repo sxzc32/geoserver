@@ -406,10 +406,14 @@ int project_geometries_to_tiff(GEOSGeometry** geometries,
         
         const GEOSGeometry* geom = geometries[i];
         GEOSGeometry* envelope = GEOSEnvelope(geom);
-        
-        const GEOSCoordSequence* env_seq = GEOSGeom_getCoordSeq(envelope);
-        unsigned int env_size;
-        GEOSCoordSeq_getSize(env_seq, &env_size);
+
+        /* GEOSEnvelope 返回的是 Polygon，GEOSGeom_getCoordSeq 仅对点/线
+         * 合法（对 Polygon 返回 NULL → getSize 段错误，曾致整个服务崩溃）；
+         * 必须先取外环再取坐标序列。 */
+        const GEOSGeometry* env_ring = GEOSGetExteriorRing(envelope);
+        const GEOSCoordSequence* env_seq = env_ring ? GEOSGeom_getCoordSeq(env_ring) : NULL;
+        unsigned int env_size = 0;
+        if (env_seq) GEOSCoordSeq_getSize(env_seq, &env_size);
         
         double min_x, min_y, max_x, max_y;
         min_x = max_x = min_y = max_y = 0;
