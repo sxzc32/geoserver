@@ -668,23 +668,83 @@ char *task_detail_json(const char *id)
     return s;
 }
 
+/* 内存任务条目 → JSON 对象 */
+static cJSON *task_row_json(const GeoTask *t)
+{
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "task_id", t->id);
+    cJSON_AddStringToObject(o, "type", t->type);
+    cJSON_AddStringToObject(o, "status", task_status_str(t->status));
+    cJSON_AddNumberToObject(o, "elapsed_ms", t->elapsed_ms);
+    cJSON_AddNumberToObject(o, "created_at", (double)t->created_at);
+    return o;
+}
+
+/* 按创建时间倒序比较（qsort 用） */
+static int cmp_task_desc(const void *a, const void *b)
+{
+    const cJSON *ja = *(const cJSON *const *)a, *jb = *(const cJSON *const *)b;
+    const cJSON *ca = cJSON_GetObjectItemCaseSensitive(ja, "created_at");
+    const cJSON *cb = cJSON_GetObjectItemCaseSensitive(jb, "created_at");
+    double va = (ca && cJSON_IsNumber(ca)) ? ca->valuedouble : 0;
+    double vb = (cb && cJSON_IsNumber(cb)) ? cb->valuedouble : 0;
+    return (vb > va) - (vb < va);
+}
+
 char *task_list_json(void)
 {
+    /* 历史全量：DB 留档（created_at 倒序）为基底；PG 不可用则降级为仅内存表 */
     cJSON *arr = cJSON_CreateArray();
+    char *dbs = db_task_list_json();
+    if (dbs) {
+        cJSON *dbarr = cJSON_Parse(dbs);
+        free(dbs);
+        if (dbarr && cJSON_IsArray(dbarr)) {
+            cJSON *it;
+            cJSON_ArrayForEach(it, dbarr)
+                cJSON_AddItemToArray(arr, cJSON_Duplicate(it, 1));
+        }
+        cJSON_Delete(dbarr);
+    }
+
+    /* 内存表覆盖 DB 中同 ID 条目（状态/耗时更新），不在 DB 的新任务追加 */
     pthread_mutex_lock(&g_tbl_lock);
     for (int i = 0; i < g_tbl_cap; i++) {
         if (!g_tbl[i].id[0]) continue;
-        cJSON *o = cJSON_CreateObject();
-        cJSON_AddStringToObject(o, "task_id", g_tbl[i].id);
-        cJSON_AddStringToObject(o, "type", g_tbl[i].type);
-        cJSON_AddStringToObject(o, "status", task_status_str(g_tbl[i].status));
-        cJSON_AddNumberToObject(o, "elapsed_ms", g_tbl[i].elapsed_ms);
-        cJSON_AddNumberToObject(o, "created_at", (double)g_tbl[i].created_at);
-        cJSON_AddItemToArray(arr, o);
+        cJSON *found = NULL, *it;
+        cJSON_ArrayForEach(it, arr) {
+            cJSON *jid = cJSON_GetObjectItemCaseSensitive(it, "task_id");
+            if (cJSON_IsString(jid) && jid->valuestring &&
+                !strcmp(jid->valuestring, g_tbl[i].id)) {
+                found = it;
+                break;
+            }
+        }
+        if (found)
+            cJSON_Delete(cJSON_DetachItemViaPointer(arr, found));
+        cJSON_AddItemToArray(arr, task_row_json(&g_tbl[i]));
     }
     pthread_mutex_unlock(&g_tbl_lock);
-    char *arrs = cJSON_PrintUnformatted(arr);
+
+    /* 整体重排：created_at 倒序（DB 倒序 + 内存追加） */
+    int n = cJSON_GetArraySize(arr);
+    cJSON **items = malloc(sizeof(cJSON *) * (size_t)(n > 0 ? n : 1));
+    if (!items) {
+        cJSON_Delete(arr);
+        return NULL;
+    }
+    int k = 0;
+    cJSON *it;
+    cJSON_ArrayForEach(it, arr) items[k++] = it;
+    qsort(items, (size_t)k, sizeof(cJSON *), cmp_task_desc);
+    cJSON *sorted = cJSON_CreateArray();
+    for (int i = 0; i < k; i++)
+        cJSON_AddItemToArray(sorted, cJSON_DetachItemViaPointer(arr, items[i]));
+    free(items);
     cJSON_Delete(arr);
+
+    char *arrs = cJSON_PrintUnformatted(sorted);
+    cJSON_Delete(sorted);
     size_t cap = (arrs ? strlen(arrs) : 2) + 16;
     char *out = malloc(cap);
     if (out)

@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <cjson/cJSON.h>
 
 static PGconn *g_conn = NULL;
 static char g_conninfo[512];
@@ -101,6 +102,45 @@ int db_task_upsert(const GeoTask *t)
     PQclear(r);
     pthread_mutex_unlock(&g_lock);
     return rc;
+}
+
+/* 任务历史列表（geos_tasks 全量，created_at 倒序）→ JSON 数组字符串（malloc）。
+ * PG 不可用返回 NULL，调用方降级为仅内存任务表。 */
+char *db_task_list_json(void)
+{
+    pthread_mutex_lock(&g_lock);
+    if (ensure_conn_locked() != 0) {
+        pthread_mutex_unlock(&g_lock);
+        return NULL;
+    }
+    const char *sql =
+        "SELECT task_id, task_type, status, elapsed_ms,"
+        " EXTRACT(EPOCH FROM created_at)::bigint"
+        " FROM geos_tasks ORDER BY created_at DESC";
+    PGresult *r = PQexec(g_conn, sql);
+    if (PQresultStatus(r) != PGRES_TUPLES_OK) {
+        fprintf(stderr, "[db] 任务历史查询失败: %s\n", PQresultErrorMessage(r));
+        PQclear(r);
+        pthread_mutex_unlock(&g_lock);
+        return NULL;
+    }
+    cJSON *arr = cJSON_CreateArray();
+    int n = PQntuples(r);
+    for (int i = 0; i < n; i++) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "task_id", PQgetvalue(r, i, 0));
+        cJSON_AddStringToObject(o, "type", PQgetvalue(r, i, 1));
+        cJSON_AddStringToObject(o, "status", PQgetvalue(r, i, 2));
+        cJSON_AddNumberToObject(o, "elapsed_ms", strtod(PQgetvalue(r, i, 3), NULL));
+        cJSON_AddNumberToObject(o, "created_at",
+                                (double)strtoll(PQgetvalue(r, i, 4), NULL, 10));
+        cJSON_AddItemToArray(arr, o);
+    }
+    PQclear(r);
+    pthread_mutex_unlock(&g_lock);
+    char *s = cJSON_PrintUnformatted(arr);
+    cJSON_Delete(arr);
+    return s ? s : strdup("[]");
 }
 
 /* ================= 空间对象留档（geos_features） ================= */
