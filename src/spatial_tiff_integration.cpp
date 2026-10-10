@@ -351,6 +351,17 @@ int project_geometries_to_tiff(GEOSGeometry** geometries,
                                 int num_geometries,
                                 const tiff_config_t* tiff,
                                 const char* output_image_path) {
+    /* 历史行为：默认填充值 255（geosview 数据融合高度需求 89 保持兼容） */
+    return project_geometries_to_tiff_fill(geometries, num_geometries, tiff,
+                                           output_image_path, 255.0);
+}
+
+/* 带 fill_value 版本：矢量范围内像素以指定值填充（单波段；多波段仍为高亮 RGB） */
+int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
+                                int num_geometries,
+                                const tiff_config_t* tiff,
+                                const char* output_image_path,
+                                double fill_value) {
     if (!geometries || !tiff || !output_image_path) return -1;
     
     if (tiff->width <= 0 || tiff->height <= 0 || tiff->bands <= 0) {
@@ -400,6 +411,10 @@ int project_geometries_to_tiff(GEOSGeometry** geometries,
     
     unsigned char* buffer = (unsigned char*)CPLMalloc(buffer_size);
     memset(buffer, 0, buffer_size);
+
+    /* 需求 89：填充值钳制到 [0,255]（输出为 GDT_Byte，超限取模会得到无意义值） */
+    if (fill_value < 0.0) fill_value = 0.0;
+    if (fill_value > 255.0) fill_value = 255.0;
     
     for (int i = 0; i < num_geometries; i++) {
         if (!geometries[i]) continue;
@@ -458,7 +473,7 @@ int project_geometries_to_tiff(GEOSGeometry** geometries,
                 
                 if (is_inside) {
                     int idx = (y * tiff->width + x) * tiff->bands;
-                    buffer[idx] = 255;
+                    buffer[idx] = (unsigned char)fill_value;
                     if (tiff->bands >= 3) {
                         buffer[idx + 1] = 128;
                         buffer[idx + 2] = 64;
@@ -482,7 +497,7 @@ int project_geometries_to_tiff(GEOSGeometry** geometries,
                     
                     if (is_inside) {
                         int idx = (y * tiff->width + x) * tiff->bands;
-                        buffer[idx] = 255;
+                        buffer[idx] = (unsigned char)fill_value;
                         if (tiff->bands >= 3) {
                             buffer[idx + 1] = 128;
                             buffer[idx + 2] = 64;
@@ -611,6 +626,17 @@ int integrate_geojson_with_tiff(const char* geojson_path,
                                  const tiff_config_t* tiff,
                                  const char* output_path,
                                  integration_result_t* result) {
+    /* 历史行为：默认填充值 255 */
+    return integrate_geojson_with_tiff_fill(geojson_path, tiff, output_path,
+                                            255.0, result);
+}
+
+/* 带 fill_value 版本（需求 89：geosview 数据融合矢量高度填充） */
+int integrate_geojson_with_tiff_fill(const char* geojson_path,
+                                 const tiff_config_t* tiff,
+                                 const char* output_path,
+                                 double fill_value,
+                                 integration_result_t* result) {
     if (!geojson_path || !tiff || !output_path || !result) return -1;
     
     double start_time = get_time_ms();
@@ -632,7 +658,8 @@ int integrate_geojson_with_tiff(const char* geojson_path,
     
     fprintf(stderr, "  读取到 %d 个几何对象\n", num_geometries);
     
-    int ret = project_geometries_to_tiff(geometries, num_geometries, tiff, output_path);
+    int ret = project_geometries_to_tiff_fill(geometries, num_geometries, tiff,
+                                              output_path, fill_value);
     
     for (int i = 0; i < num_geometries; i++) {
         if (geometries[i]) {
@@ -709,6 +736,17 @@ int auto_integrate_spatial_with_tiff(const char* spatial_data_path,
                                       const char* tiff_path,
                                       const char* output_path,
                                       integration_result_t* result) {
+    /* 历史行为：默认填充值 255 */
+    return auto_integrate_spatial_with_tiff_fill(spatial_data_path, tiff_path,
+                                                 output_path, 255.0, result);
+}
+
+/* 带 fill_value 版本：GeoJSON 通道矢量范围内像素以该值填充（需求 89） */
+int auto_integrate_spatial_with_tiff_fill(const char* spatial_data_path,
+                                      const char* tiff_path,
+                                      const char* output_path,
+                                      double fill_value,
+                                      integration_result_t* result) {
     if (!spatial_data_path || !tiff_path || !output_path || !result) return -1;
     
     fprintf(stderr, "自动整合空间数据与 TIFF...\n");
@@ -732,7 +770,8 @@ int auto_integrate_spatial_with_tiff(const char* spatial_data_path,
         case SPATIAL_KML:
             return integrate_kml_with_tiff(spatial_data_path, &tiff, output_path, result);
         case SPATIAL_GEOJSON:
-            return integrate_geojson_with_tiff(spatial_data_path, &tiff, output_path, result);
+            return integrate_geojson_with_tiff_fill(spatial_data_path, &tiff,
+                                                    output_path, fill_value, result);
         case SPATIAL_OBJ:
         {
             white_model_config_t model_config;

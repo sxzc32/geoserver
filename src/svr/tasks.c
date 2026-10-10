@@ -279,9 +279,13 @@ static void run_integrate(GeoTask *t, const char *params_json)
             integration_result_t r;
             memset(&r, 0, sizeof(r));
 
+            /* 需求 89（geosview 数据融合高度）：可选 height，矢量范围以该值填充 */
+            cJSON *hitem = cJSON_GetObjectItem(p, "height");
+            double fill = (hitem && cJSON_IsNumber(hitem)) ? hitem->valuedouble : 255.0;
+
             /* ---- 计算段：持全局计算锁 ---- */
             pthread_mutex_lock(&g_geo_lock);
-            rc = auto_integrate_spatial_with_tiff(spatial, tiff, out, &r);
+            rc = auto_integrate_spatial_with_tiff_fill(spatial, tiff, out, fill, &r);
             pthread_mutex_unlock(&g_geo_lock);
             /* ---- 计算段结束 ---- */
 

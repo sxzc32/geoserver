@@ -184,6 +184,34 @@ int auto_integrate_spatial_with_tiff(const char* spatial_data_path,
                                       integration_result_t* result);
 
 /**
+ * @brief 自动整合（带矢量填充值）：GeoJSON 通道矢量范围内像素以 fill_value 填充
+ *        （单波段 TIFF；多波段影像保持历史高亮色），其余通道同无填充版本
+ */
+int auto_integrate_spatial_with_tiff_fill(const char* spatial_data_path,
+                                      const char* tiff_path,
+                                      const char* output_path,
+                                      double fill_value,
+                                      integration_result_t* result);
+
+/**
+ * @brief GeoJSON 与 TIFF 整合（带矢量填充值），语义同上
+ */
+int integrate_geojson_with_tiff_fill(const char* geojson_path,
+                                 const tiff_config_t* tiff,
+                                 const char* output_path,
+                                 double fill_value,
+                                 integration_result_t* result);
+
+/**
+ * @brief 几何投影填充（带 fill_value），语义同 project_geometries_to_tiff
+ */
+int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
+                                int num_geometries,
+                                const tiff_config_t* tiff,
+                                const char* output_image_path,
+                                double fill_value);
+
+/**
  * @brief 检测空间数据格式
  * @param file_path 文件路径
  * @return 空间数据类型
