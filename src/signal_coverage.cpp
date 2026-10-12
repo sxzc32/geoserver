@@ -237,13 +237,22 @@ static double calculate_max_range_for_direction(const signal_source_t* source,
         // 计算仰角偏差，超出波束范围则信号衰减
         double elevation_diff = fabs(actual_elevation_rad - antenna_elevation_rad);
         if (elevation_diff > M_PI / 2) elevation_diff = M_PI - elevation_diff;
-        
-        double antenna_gain_factor = 1.0;
-        if (elevation_diff > beam_width_rad / 2) {
-            // 超出主波束，信号衰减
-            double excess = elevation_diff - beam_width_rad / 2;
-            antenna_gain_factor = exp(-excess / deg2rad(10.0));
+
+        /* 需求 107：最小仰角真正接入——目标实际仰角低于天线最小仰角
+         * （垂直面方向图下缘）时，按超出量衰减，与主瓣外同一模型；
+         * 原先该参数解析进结构体后全代码无任何读取 */
+        double min_elev_rad = deg2rad(source->min_elevation > 0 ? source->min_elevation : 0.0);
+
+        double excess = 0.0;
+        if (elevation_diff > beam_width_rad / 2)
+            excess = elevation_diff - beam_width_rad / 2;
+        if (actual_elevation_rad < min_elev_rad) {
+            double lower_excess = min_elev_rad - actual_elevation_rad;
+            if (lower_excess > excess) excess = lower_excess;
         }
+
+        double antenna_gain_factor = (excess > 0.0)
+            ? exp(-excess / deg2rad(10.0)) : 1.0;
         
         double path_loss = 0;
         switch (model) {
@@ -267,10 +276,13 @@ static double calculate_max_range_for_direction(const signal_source_t* source,
         double received_power = source->power + source->antenna_gain - path_loss + 10 * log10(antenna_gain_factor);
         if (received_power < sensitivity_threshold) break;
         
+        /* 需求 107：LOS 沿线采样步长固定 100 米（原硬编码步长即此值），
+         * 不随用户计算步长缩小——否则小步长下 LOS 采样点数量平方级膨胀，
+         * 任务耗时不可控 */
         double los_factor = check_line_of_sight(terrain,
                                                   source->longitude, source->latitude, source->altitude,
                                                   tgt_lon, tgt_lat, tgt_alt,
-                                                  step_meters);
+                                                  step_meters < 100.0 ? 100.0 : step_meters);
         
         if (los_factor < 0.1) break;
         
@@ -312,10 +324,13 @@ static GEOSGeometry* create_terrain_aware_polygon(const signal_source_t* source,
                                                     propagation_model_t model,
                                                     double height,
                                                     double max_distance,
-                                                    int num_rays) {
+                                                    int num_rays,
+                                                    double step_meters) {
     if (num_rays < 8) num_rays = 360;
-    
-    double step_meters = 100.0;
+
+    /* 需求 107：计算步长真正接入射线采样（原硬编码 100.0 米，
+     * 用户在页面设置的步长毫无效果）；调用方已钳制 [10,1000] */
+    if (step_meters <= 0) step_meters = 100.0;
     double* ranges = (double*)malloc(num_rays * sizeof(double));
     if (!ranges) return NULL;
     
@@ -383,6 +398,13 @@ int calculate_signal_coverage(const signal_source_t* source,
     if (max_distance > 0 && max_distance < adjusted_max_distance) {
         adjusted_max_distance = max_distance;
     }
+
+    /* 需求 107：计算步长真正接入地形射线采样；钳制 [10,1000] 米——
+     * 过小会导致 1800 射线 × 10 层 × 长距离步进迭代爆炸，过大失去采样意义 */
+    if (step_distance <= 0) step_distance = 100.0;
+    if (step_distance < 10.0) step_distance = 10.0;
+    if (step_distance > 1000.0) step_distance = 1000.0;
+    fprintf(stderr, "  采样步长: %.0f 米\n", step_distance);
     
     double height_levels[] = {10, 30, 50, 100, 200, 500, 1000, 2000, 5000, 10000};
     int num_levels = sizeof(height_levels) / sizeof(double);
@@ -446,7 +468,8 @@ int calculate_signal_coverage(const signal_source_t* source,
         
         if (has_terrain) {
             polygon = create_terrain_aware_polygon(source, terrain, model,
-                                                     height, adjusted_max_distance, 1800);
+                                                     height, adjusted_max_distance, 1800,
+                                                     step_distance);
         } else {
             double terrain_factor = calculate_terrain_attenuation(source,
                                                                    source->longitude,
