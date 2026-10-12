@@ -471,15 +471,20 @@ int calculate_signal_coverage(const signal_source_t* source,
                                                      height, adjusted_max_distance, 1800,
                                                      step_distance);
         } else {
-            double terrain_factor = calculate_terrain_attenuation(source,
-                                                                   source->longitude,
-                                                                   source->latitude + height / 111320.0,
-                                                                   terrain);
-            
-            double coverage_radius = height * terrain_factor * (received_power - sensitivity_threshold) / 10.0;
-            if (coverage_radius > adjusted_max_distance) coverage_radius = adjusted_max_distance;
+            /* 需求 107：原公式 coverage_radius = height * terrain_factor *
+             * (received_power - sensitivity_threshold) / 10.0 将"高度层"
+             * 误当作传播距离参与半径计算，半径被高度层（10~10000 米）钳死，
+             * 最大只能算出约 6.7 公里（用户观察"覆盖半径最多 10 公里"的根因），
+             * 且频率/功率/模型只通过病态公式间接影响结果。
+             * 修复：与地形模式共用同一套信号外推解算（terrain = NULL，单方向），
+             * 覆盖半径由传播模型解出（接收功率低于灵敏度 -90dBm 即止，
+             * 或到达最大距离上限），频率/功率/天线增益/模型/最大距离全部真实生效 */
+            double coverage_radius = calculate_max_range_for_direction(
+                source, NULL, model, 0.0, adjusted_max_distance, step_distance, 0, height);
+            fprintf(stderr, "  [线程%d] 高度层 %.0f 米: 无地形覆盖半径=%.0f 米\n",
+                    omp_get_thread_num(), height, coverage_radius);
             if (coverage_radius < 10) coverage_radius = 10;
-            
+
             polygon = create_coverage_polygon(source->longitude,
                                                source->latitude,
                                                coverage_radius, 64);
