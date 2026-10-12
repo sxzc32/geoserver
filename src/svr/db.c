@@ -205,8 +205,14 @@ static int ensure_conn_locked(void)
 /* 持锁状态下确保连接 + features 表就绪（CRUD 强制可用，失败直接报错） */
 static int features_ensure_locked(void)
 {
-    if (g_features_ready && g_conn) return 0;
-    if (ensure_conn_locked() != 0) return -1;
+    /* 每次都经 ensure_conn_locked 探活重连：连接可能被 PG 重启/网络中断悄悄杀掉，
+     * 若仅凭 ready 标志跳过探活，死连接上 PQexec 返回 NULL（错误信息为空），
+     * 且无人复位 g_features_ready，导致 features 接口永久 503 直至进程重启 */
+    if (ensure_conn_locked() != 0) {
+        g_features_ready = 0;
+        return -1;
+    }
+    if (g_features_ready) return 0;
     PGresult *r = PQexec(g_conn, FEATURES_SCHEMA_SQL);
     if (PQresultStatus(r) != PGRES_COMMAND_OK) {
         fprintf(stderr, "[db] geos_features 建表失败: %s\n",
