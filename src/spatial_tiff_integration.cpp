@@ -412,6 +412,31 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
     unsigned char* buffer = (unsigned char*)CPLMalloc(buffer_size);
     memset(buffer, 0, buffer_size);
 
+    /* 需求 106（二次修复）：融合后矢量与 TIFF 非重叠区域高度异常——
+     * 原实现底图全零，矢量仅覆盖重叠像素，非重叠区域丢失原 TIFF 数值。
+     * 现先把原 TIFF 各波段读入缓冲作为底图，再在其上叠加矢量填充；
+     * 原 TIFF 读取失败时退化为原有的全零底图行为 */
+    {
+        GDALDatasetH hSrcDS = tiff->tiff_path[0] ? GDALOpen(tiff->tiff_path, GA_ReadOnly) : NULL;
+        if (hSrcDS) {
+            for (int band = 0; band < tiff->bands; band++) {
+                GDALRasterBandH hSrcBand = GDALGetRasterBand(hSrcDS, band + 1);
+                if (!hSrcBand) continue;
+                if (GDALRasterIO(hSrcBand, GF_Read, 0, 0, tiff->width, tiff->height,
+                                 buffer + band, tiff->width, tiff->height, GDT_Byte,
+                                 tiff->bands, tiff->width * tiff->bands) != CE_None) {
+                    fprintf(stderr, "读取原 TIFF 第 %d 波段失败，该波段底图保持 0\n", band + 1);
+                }
+            }
+            GDALClose(hSrcDS);
+            fprintf(stderr, "已载入原 TIFF 底图数据（%dx%d, %d 波段），非重叠区域保持原值\n",
+                    tiff->width, tiff->height, tiff->bands);
+        } else {
+            fprintf(stderr, "无法打开原 TIFF（%s）读取底图数据，非重叠区域将保持 0\n",
+                    tiff->tiff_path[0] ? tiff->tiff_path : "(空路径)");
+        }
+    }
+
     /* 需求 89：填充值钳制到 [0,255]（输出为 GDT_Byte，超限取模会得到无意义值） */
     if (fill_value < 0.0) fill_value = 0.0;
     if (fill_value > 255.0) fill_value = 255.0;
