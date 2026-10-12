@@ -30,7 +30,10 @@ typedef struct {
     int width;                    // 图像宽度
     int height;                   // 图像高度
     int bands;                    // 波段数
-    char projection[128];         // 投影信息
+    char projection[2048];        // 投影信息（WKT 较长，128 会截断致 GeoKeys 丢失，需求 106）
+    int data_type;                // 源 TIFF 像素数据类型（GDALDataType，需求 106 输出保持一致）
+    double geotransform[6];       // 源 TIFF 仿射变换参数（需求 106 原样回写输出）
+    int has_geotransform;         // 是否成功读取仿射变换参数
 } tiff_config_t;
 
 // 整合结果

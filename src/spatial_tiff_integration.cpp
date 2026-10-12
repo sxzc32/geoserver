@@ -73,13 +73,18 @@ int read_tiff_metadata(const char* tiff_path, tiff_config_t* config) {
     config->width = GDALGetRasterXSize(hDS);
     config->height = GDALGetRasterYSize(hDS);
     config->bands = GDALGetRasterCount(hDS);
-    
+    /* 需求 106（三次修复）：记录源像素类型，融合输出保持一致
+     * （此前输出硬编码 GDT_Byte，16 位源被截断为 8 位导致文件缩小） */
+    config->data_type = (int)GDALGetRasterDataType(GDALGetRasterBand(hDS, 1));
+
     double adfGeoTransform[6];
     if (GDALGetGeoTransform(hDS, adfGeoTransform) == CE_None) {
         config->min_lon = adfGeoTransform[0];
         config->max_lat = adfGeoTransform[3];
         config->max_lon = adfGeoTransform[0] + adfGeoTransform[1] * config->width;
         config->min_lat = adfGeoTransform[3] + adfGeoTransform[5] * config->height;
+        memcpy(config->geotransform, adfGeoTransform, sizeof(adfGeoTransform));
+        config->has_geotransform = 1;
     }
     
     const char* pszProjection = GDALGetProjectionRef(hDS);
@@ -347,6 +352,33 @@ int read_whitemodel_geometries(const white_model_config_t* model_config,
     return count;
 }
 
+/* 需求 106（三次修复）：融合输出保持源 TIFF 像素类型的辅助函数。
+ * 此前输出硬编码 GDT_Byte，16 位源 TIFF 被截断为 8 位——高程>255 削顶、
+ * 文件缩小为 1/n，且压缩方式也与输入不一致 */
+static double clamp_fill_value(double v, GDALDataType t) {
+    switch (t) {
+        case GDT_Byte:   return v < 0 ? 0 : (v > 255 ? 255 : v);
+        case GDT_UInt16: return v < 0 ? 0 : (v > 65535 ? 65535 : v);
+        case GDT_Int16:  return v < -32768 ? -32768 : (v > 32767 ? 32767 : v);
+        case GDT_UInt32: return v < 0 ? 0 : (v > 4294967295.0 ? 4294967295.0 : v);
+        case GDT_Int32:  return v < -2147483648.0 ? -2147483648.0
+                              : (v > 2147483647.0 ? 2147483647.0 : v);
+        default:         return v; /* 浮点类型无需钳制 */
+    }
+}
+
+static void store_pixel_value(unsigned char* base, size_t idx, double v, GDALDataType t) {
+    switch (t) {
+        case GDT_Byte:    ((unsigned char*)base)[idx] = (unsigned char)v; break;
+        case GDT_UInt16:  ((unsigned short*)base)[idx] = (unsigned short)v; break;
+        case GDT_Int16:   ((short*)base)[idx] = (short)v; break;
+        case GDT_UInt32:  ((unsigned int*)base)[idx] = (unsigned int)v; break;
+        case GDT_Int32:   ((int*)base)[idx] = (int)v; break;
+        case GDT_Float32: ((float*)base)[idx] = (float)v; break;
+        default:          ((double*)base)[idx] = v; break;
+    }
+}
+
 int project_geometries_to_tiff(GEOSGeometry** geometries,
                                 int num_geometries,
                                 const tiff_config_t* tiff,
@@ -369,9 +401,13 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
         return -1;
     }
     
-    size_t buffer_size = (size_t)tiff->width * tiff->height * tiff->bands;
-    if (buffer_size > 512 * 1024 * 1024) {
-        fprintf(stderr, "TIFF 缓冲区过大 (%zu MB)，超过 512MB 限制\n", buffer_size / (1024 * 1024));
+    GDALDataType out_type = (tiff->data_type >= GDT_Byte && tiff->data_type <= GDT_Float64)
+                                ? (GDALDataType)tiff->data_type : GDT_Byte;
+    size_t type_sz = ((size_t)GDALGetDataTypeSize(out_type) + 7) / 8;
+
+    size_t buffer_size = (size_t)tiff->width * tiff->height * tiff->bands * type_sz;
+    if (buffer_size > (size_t)2 * 1024 * 1024 * 1024) {
+        fprintf(stderr, "TIFF 缓冲区过大 (%zu MB)，超过 2GB 限制\n", buffer_size / (1024 * 1024));
         return -1;
     }
     
@@ -386,12 +422,10 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
     
     char** papszOptions = NULL;
     papszOptions = CSLSetNameValue(papszOptions, "INTERLEAVE", "PIXEL");
-    papszOptions = CSLSetNameValue(papszOptions, "COMPRESS", "LZW");
-    papszOptions = CSLSetNameValue(papszOptions, "PREDICTOR", "2");
     
     GDALDatasetH hOutDS = GDALCreate(hDriver, output_image_path,
                                       tiff->width, tiff->height, tiff->bands,
-                                      GDT_Byte, papszOptions);
+                                      out_type, papszOptions);
     CSLDestroy(papszOptions);
     
     if (!hOutDS) {
@@ -400,12 +434,16 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
     }
     
     double adfGeoTransform[6];
-    adfGeoTransform[0] = tiff->min_lon;
-    adfGeoTransform[1] = (tiff->max_lon - tiff->min_lon) / tiff->width;
-    adfGeoTransform[2] = 0;
-    adfGeoTransform[3] = tiff->max_lat;
-    adfGeoTransform[4] = 0;
-    adfGeoTransform[5] = (tiff->min_lat - tiff->max_lat) / tiff->height;
+    if (tiff->has_geotransform) {
+        memcpy(adfGeoTransform, tiff->geotransform, sizeof(adfGeoTransform));
+    } else {
+        adfGeoTransform[0] = tiff->min_lon;
+        adfGeoTransform[1] = (tiff->max_lon - tiff->min_lon) / tiff->width;
+        adfGeoTransform[2] = 0;
+        adfGeoTransform[3] = tiff->max_lat;
+        adfGeoTransform[4] = 0;
+        adfGeoTransform[5] = (tiff->min_lat - tiff->max_lat) / tiff->height;
+    }
     GDALSetGeoTransform(hOutDS, adfGeoTransform);
     GDALSetProjection(hOutDS, tiff->projection);
     
@@ -423,9 +461,17 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
                 GDALRasterBandH hSrcBand = GDALGetRasterBand(hSrcDS, band + 1);
                 if (!hSrcBand) continue;
                 if (GDALRasterIO(hSrcBand, GF_Read, 0, 0, tiff->width, tiff->height,
-                                 buffer + band, tiff->width, tiff->height, GDT_Byte,
-                                 tiff->bands, tiff->width * tiff->bands) != CE_None) {
+                                 buffer + band * type_sz, tiff->width, tiff->height, out_type,
+                                 (GSpacing)tiff->bands * type_sz,
+                                 (GSpacing)tiff->width * tiff->bands * type_sz) != CE_None) {
                     fprintf(stderr, "读取原 TIFF 第 %d 波段失败，该波段底图保持 0\n", band + 1);
+                }
+                {
+                    int has_nd = 0;
+                    double nd = GDALGetRasterNoDataValue(hSrcBand, &has_nd);
+                    if (has_nd) {
+                        GDALSetRasterNoDataValue(GDALGetRasterBand(hOutDS, band + 1), nd);
+                    }
                 }
             }
             GDALClose(hSrcDS);
@@ -437,9 +483,8 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
         }
     }
 
-    /* 需求 89：填充值钳制到 [0,255]（输出为 GDT_Byte，超限取模会得到无意义值） */
-    if (fill_value < 0.0) fill_value = 0.0;
-    if (fill_value > 255.0) fill_value = 255.0;
+    /* 需求 89/106：填充值钳制到输出像素类型可表示范围（超限取模会得到无意义值） */
+    fill_value = clamp_fill_value(fill_value, out_type);
     
     /* 需求 106：统计实际填充像素数与范围外要素数，防止静默产出全零图 */
     long filled_total = 0;
@@ -511,10 +556,10 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
                 int row = (int)floor((tiff->max_lat - lat) / (-adfGeoTransform[5]));
                 if (col >= 0 && col < tiff->width && row >= 0 && row < tiff->height) {
                     int idx = (row * tiff->width + col) * tiff->bands;
-                    buffer[idx] = (unsigned char)fill_value;
+                    store_pixel_value(buffer, idx, fill_value, out_type);
                     if (tiff->bands >= 3) {
-                        buffer[idx + 1] = 128;
-                        buffer[idx + 2] = 64;
+                        store_pixel_value(buffer, idx + 1, 128, out_type);
+                        store_pixel_value(buffer, idx + 2, 64, out_type);
                     }
                     filled_this++;
                 }
@@ -545,10 +590,10 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
 
                 if (is_inside) {
                     int idx = (y * tiff->width + x) * tiff->bands;
-                    buffer[idx] = (unsigned char)fill_value;
+                    store_pixel_value(buffer, idx, fill_value, out_type);
                     if (tiff->bands >= 3) {
-                        buffer[idx + 1] = 128;
-                        buffer[idx + 2] = 64;
+                        store_pixel_value(buffer, idx + 1, 128, out_type);
+                        store_pixel_value(buffer, idx + 2, 64, out_type);
                     }
                     inside_count++;
                     filled_this++;
@@ -570,10 +615,10 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
 
                     if (is_inside) {
                         int idx = (y * tiff->width + x) * tiff->bands;
-                        buffer[idx] = (unsigned char)fill_value;
+                        store_pixel_value(buffer, idx, fill_value, out_type);
                         if (tiff->bands >= 3) {
-                            buffer[idx + 1] = 128;
-                            buffer[idx + 2] = 64;
+                            store_pixel_value(buffer, idx + 1, 128, out_type);
+                            store_pixel_value(buffer, idx + 2, 64, out_type);
                         }
                     }
                 }
@@ -590,10 +635,10 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
             int row = (int)floor((tiff->max_lat - cy) / (-adfGeoTransform[5]));
             if (col >= 0 && col < tiff->width && row >= 0 && row < tiff->height) {
                 int idx = (row * tiff->width + col) * tiff->bands;
-                buffer[idx] = (unsigned char)fill_value;
+                store_pixel_value(buffer, idx, fill_value, out_type);
                 if (tiff->bands >= 3) {
-                    buffer[idx + 1] = 128;
-                    buffer[idx + 2] = 64;
+                    store_pixel_value(buffer, idx + 1, 128, out_type);
+                    store_pixel_value(buffer, idx + 2, 64, out_type);
                 }
                 filled_this++;
             }
@@ -622,15 +667,17 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
     for (int band = 0; band < tiff->bands; band++) {
         GDALRasterBandH hBand = GDALGetRasterBand(hOutDS, band + 1);
         GDALRasterIO(hBand, GF_Write, 0, 0, tiff->width, tiff->height,
-                     buffer + band, tiff->width, tiff->height, GDT_Byte,
-                     tiff->bands, tiff->width * tiff->bands);
+                     buffer + band * type_sz, tiff->width, tiff->height, out_type,
+                     (GSpacing)tiff->bands * type_sz,
+                     (GSpacing)tiff->width * tiff->bands * type_sz);
     }
     
     CPLFree(buffer);
     GDALClose(hOutDS);
     
-    fprintf(stderr, "整合结果已导出到：%s (%dx%d, %d bands, LZW压缩)\n",
-            output_image_path, tiff->width, tiff->height, tiff->bands);
+    fprintf(stderr, "整合结果已导出到：%s (%dx%d, %d bands, %s, 不压缩)\n",
+            output_image_path, tiff->width, tiff->height, tiff->bands,
+            GDALGetDataTypeName(out_type));
     return 0;
 }
 
