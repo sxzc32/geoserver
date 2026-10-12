@@ -291,6 +291,8 @@ static void run_integrate(GeoTask *t, const char *params_json)
 
             if (rc == 0)
                 snprintf(msg, sizeof(msg), "整合完成：%s", r.status_message);
+            else if (r.status_message[0])
+                snprintf(msg, sizeof(msg), "空间数据与 TIFF 整合失败：%s", r.status_message);
             else
                 snprintf(msg, sizeof(msg), "空间数据与 TIFF 整合失败");
         }

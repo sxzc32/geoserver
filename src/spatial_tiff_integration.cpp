@@ -416,9 +416,13 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
     if (fill_value < 0.0) fill_value = 0.0;
     if (fill_value > 255.0) fill_value = 255.0;
     
+    /* 需求 106：统计实际填充像素数与范围外要素数，防止静默产出全零图 */
+    long filled_total = 0;
+    int out_of_extent = 0;
+
     for (int i = 0; i < num_geometries; i++) {
         if (!geometries[i]) continue;
-        
+
         const GEOSGeometry* geom = geometries[i];
         GEOSGeometry* envelope = GEOSEnvelope(geom);
 
@@ -448,29 +452,72 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
         }
         
         GEOSGeom_destroy(envelope);
-        
+
+        /* 需求 106：几何与 TIFF 地理范围完全不相交时跳过并计数，
+         * 避免静默产出全零图还报成功。
+         * 注意点要素的 GEOSEnvelope 返回 POINT（无外环，env_size<4），
+         * 此时不能据此判范围外，由下方点路径逐点做边界判定 */
+        if (env_size >= 4 &&
+            (max_x < tiff->min_lon || min_x > tiff->max_lon ||
+             max_y < tiff->min_lat || min_y > tiff->max_lat)) {
+            out_of_extent++;
+            continue;
+        }
+
+        int filled_this = 0;
+
+        /* 需求 106：点/多点按坐标直接反算像素填充。
+         * 原逐像素判定用「像素左上角点 vs 几何」，点要素必须与某像素
+         * 角点坐标完全一致才命中——实际上几乎永远无法命中（全零图） */
+        int gtype = GEOSGeomTypeId(geom);
+        if (gtype == GEOS_POINT || gtype == GEOS_MULTIPOINT) {
+            int npts = (gtype == GEOS_POINT) ? 1
+                       : GEOSGetNumGeometries(geom);
+            for (int p = 0; p < npts; p++) {
+                const GEOSGeometry* pt = (gtype == GEOS_POINT)
+                    ? geom : GEOSGetGeometryN(geom, p);
+                if (!pt) continue;
+                const GEOSCoordSequence* pcs = GEOSGeom_getCoordSeq(pt);
+                if (!pcs) continue;
+                double lon, lat;
+                GEOSCoordSeq_getX(pcs, 0, &lon);
+                GEOSCoordSeq_getY(pcs, 0, &lat);
+                int col = (int)floor((lon - tiff->min_lon) / adfGeoTransform[1]);
+                int row = (int)floor((tiff->max_lat - lat) / (-adfGeoTransform[5]));
+                if (col >= 0 && col < tiff->width && row >= 0 && row < tiff->height) {
+                    int idx = (row * tiff->width + col) * tiff->bands;
+                    buffer[idx] = (unsigned char)fill_value;
+                    if (tiff->bands >= 3) {
+                        buffer[idx + 1] = 128;
+                        buffer[idx + 2] = 64;
+                    }
+                    filled_this++;
+                }
+            }
+        } else {
         int x_min = (int)((min_x - tiff->min_lon) / adfGeoTransform[1]);
         int y_min = (int)((max_y - tiff->max_lat) / adfGeoTransform[5]);
         int x_max = (int)((max_x - tiff->min_lon) / adfGeoTransform[1]);
         int y_max = (int)((min_y - tiff->max_lat) / adfGeoTransform[5]);
-        
+
         x_min = std::max(0, x_min);
         y_min = std::max(0, y_min);
         x_max = std::min(tiff->width - 1, x_max);
         y_max = std::min(tiff->height - 1, y_max);
-        
+
         for (int y = y_min; y <= y_max; y++) {
             int inside_count = 0;
             for (int x = x_min; x <= x_max; x++) {
-                double lon = tiff->min_lon + x * adfGeoTransform[1];
-                double lat = tiff->max_lat + y * adfGeoTransform[5];
-                
+                /* 需求 106：测试点改用像素中心（原为左上角，整体偏移半个像素） */
+                double lon = tiff->min_lon + (x + 0.5) * adfGeoTransform[1];
+                double lat = tiff->max_lat + (y + 0.5) * adfGeoTransform[5];
+
                 GEOSGeometry* point = GEOSGeom_createPointFromXY(lon, lat);
                 if (!point) continue;
-                
+
                 char is_inside = GEOSContains(geom, point) || GEOSWithin(point, geom);
                 GEOSGeom_destroy(point);
-                
+
                 if (is_inside) {
                     int idx = (y * tiff->width + x) * tiff->bands;
                     buffer[idx] = (unsigned char)fill_value;
@@ -479,22 +526,23 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
                         buffer[idx + 2] = 64;
                     }
                     inside_count++;
+                    filled_this++;
                 }
             }
-            
+
             if (inside_count == 0 && x_max - x_min > 2) {
                 int step = (x_max - x_min) / 4;
                 if (step < 1) step = 1;
                 for (int x = x_min; x <= x_max; x += step) {
-                    double lon = tiff->min_lon + x * adfGeoTransform[1];
-                    double lat = tiff->max_lat + y * adfGeoTransform[5];
-                    
+                    double lon = tiff->min_lon + (x + 0.5) * adfGeoTransform[1];
+                    double lat = tiff->max_lat + (y + 0.5) * adfGeoTransform[5];
+
                     GEOSGeometry* point = GEOSGeom_createPointFromXY(lon, lat);
                     if (!point) continue;
-                    
+
                     char is_inside = GEOSContains(geom, point) || GEOSWithin(point, geom);
                     GEOSGeom_destroy(point);
-                    
+
                     if (is_inside) {
                         int idx = (y * tiff->width + x) * tiff->bands;
                         buffer[idx] = (unsigned char)fill_value;
@@ -506,7 +554,45 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
                 }
             }
         }
+        }
+
+        /* 需求 106：范围相交但逐像素判定零命中（如亚像素小面/细线）时，
+         * 以包络中心所在像素兜底，保证范围内要素至少落到一个像素 */
+        if (filled_this == 0) {
+            double cx = 0.5 * (min_x + max_x);
+            double cy = 0.5 * (min_y + max_y);
+            int col = (int)floor((cx - tiff->min_lon) / adfGeoTransform[1]);
+            int row = (int)floor((tiff->max_lat - cy) / (-adfGeoTransform[5]));
+            if (col >= 0 && col < tiff->width && row >= 0 && row < tiff->height) {
+                int idx = (row * tiff->width + col) * tiff->bands;
+                buffer[idx] = (unsigned char)fill_value;
+                if (tiff->bands >= 3) {
+                    buffer[idx + 1] = 128;
+                    buffer[idx + 2] = 64;
+                }
+                filled_this++;
+            }
+        }
+
+        if (filled_this > 0) {
+            filled_total += filled_this;
+        } else {
+            out_of_extent++;
+        }
     }
+
+    /* 需求 106：所有要素均未覆盖任何像素（典型为矢量整体位于 TIFF
+     * 地理范围之外）时判定整合失败，不再静默输出全零图 */
+    if (filled_total == 0) {
+        CPLFree(buffer);
+        GDALClose(hOutDS);
+        remove(output_image_path);
+        fprintf(stderr, "矢量几何均未落在 TIFF 地理范围内（范围外要素 %d 个），未生成融合数据\n",
+                out_of_extent);
+        return -2;
+    }
+
+    fprintf(stderr, "填充像素 %ld 个，范围外要素 %d 个\n", filled_total, out_of_extent);
     
     for (int band = 0; band < tiff->bands; band++) {
         GDALRasterBandH hBand = GDALGetRasterBand(hOutDS, band + 1);
@@ -565,6 +651,9 @@ int integrate_shp_with_tiff(const char* shp_path,
         snprintf(result->status_message, sizeof(result->status_message),
                 "整合成功，处理 %d 个要素", num_geometries);
         fprintf(stderr, "整合完成，耗时：%.2f ms\n", result->processing_time_ms);
+    } else if (ret == -2) {
+        snprintf(result->status_message, sizeof(result->status_message),
+                "矢量几何均位于 TIFF 地理范围之外，无法融合");
     } else {
         snprintf(result->status_message, sizeof(result->status_message),
                 "整合失败");
@@ -614,6 +703,9 @@ int integrate_kml_with_tiff(const char* kml_path,
     if (ret == 0) {
         snprintf(result->status_message, sizeof(result->status_message),
                 "KML 整合成功，处理 %d 个要素", num_geometries);
+    } else if (ret == -2) {
+        snprintf(result->status_message, sizeof(result->status_message),
+                "矢量几何均位于 TIFF 地理范围之外，无法融合");
     } else {
         snprintf(result->status_message, sizeof(result->status_message),
                 "KML 整合失败");
@@ -675,6 +767,9 @@ int integrate_geojson_with_tiff_fill(const char* geojson_path,
     if (ret == 0) {
         snprintf(result->status_message, sizeof(result->status_message),
                 "GeoJSON 整合成功，处理 %d 个要素", num_geometries);
+    } else if (ret == -2) {
+        snprintf(result->status_message, sizeof(result->status_message),
+                "矢量几何均位于 TIFF 地理范围之外，无法融合");
     } else {
         snprintf(result->status_message, sizeof(result->status_message),
                 "GeoJSON 整合失败");
