@@ -2224,6 +2224,48 @@ int geometry_coordinate_dimension(const GEOSGeometry *geom) {
     return GEOSGeom_getCoordinateDimension(geom);
 }
 
+/* 需求 108：面要素环的首尾坐标重复（WKT 闭合环多写一个点），
+ * GEOSGetNumCoordinates 返回的是坐标总数，多边形顶点数会恰好多 1/环。
+ * 逐环判定首尾重合并扣除，返回真实顶点数；点/线维持坐标数语义 */
+static int count_ring_unique_points(const GEOSGeometry *ring) {
+    const GEOSCoordSequence *seq = GEOSGeom_getCoordSeq(ring);
+    if (!seq) return 0;
+    unsigned int n = 0;
+    if (!GEOSCoordSeq_getSize(seq, &n)) return 0;
+    if (n > 1) {
+        double x0, y0, x1, y1;
+        if (GEOSCoordSeq_getX(seq, 0, &x0) && GEOSCoordSeq_getY(seq, 0, &y0) &&
+            GEOSCoordSeq_getX(seq, n - 1, &x1) && GEOSCoordSeq_getY(seq, n - 1, &y1) &&
+            x0 == x1 && y0 == y1)
+            return (int)n - 1;
+    }
+    return (int)n;
+}
+
+static int count_unique_points_rec(const GEOSGeometry *geom) {
+    if (!geom) return 0;
+    int gid = GEOSGeomTypeId(geom);
+    if (gid == GEOS_POLYGON) {
+        int total = 0;
+        const GEOSGeometry *er = GEOSGetExteriorRing(geom);
+        if (er) total += count_ring_unique_points(er);
+        int ni = GEOSGetNumInteriorRings(geom);
+        for (int i = 0; i < ni; i++) {
+            const GEOSGeometry *ir = GEOSGetInteriorRingN(geom, i);
+            if (ir) total += count_ring_unique_points(ir);
+        }
+        return total;
+    }
+    if (gid == GEOS_MULTIPOLYGON || gid == GEOS_GEOMETRYCOLLECTION) {
+        int n = GEOSGetNumGeometries(geom);
+        int total = 0;
+        for (int i = 0; i < n; i++)
+            total += count_unique_points_rec(GEOSGetGeometryN(geom, i));
+        return total;
+    }
+    return GEOSGetNumCoordinates(geom);
+}
+
 /**
  * @brief 获取几何对象内的点数
  * @param geom 几何对象
@@ -2231,8 +2273,8 @@ int geometry_coordinate_dimension(const GEOSGeometry *geom) {
  */
 int geometry_num_points(const GEOSGeometry *geom) {
     if (!geom) return -1;
-    
-    return GEOSGetNumCoordinates(geom);
+
+    return count_unique_points_rec(geom);
 }
 
 /**
