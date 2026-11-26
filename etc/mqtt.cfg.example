@@ -1,0 +1,10 @@
+# MQTT 客户端配置（可选：不配则不广播状态到 MQTT broker）
+#
+# ★ 复制为本文件：cp etc/mqtt.cfg.example etc/mqtt.cfg
+
+host=127.0.0.1
+port=1883
+user=your_mqtt_user
+pswd=your_mqtt_password
+topic=geoserver/data
+timeout=30

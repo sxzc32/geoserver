@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* 测试空间对象 CRUD 与空间关系查询（/api/geos/features*，依赖 PG 存储） */
 #include <stdlib.h>
 #include <stdio.h>

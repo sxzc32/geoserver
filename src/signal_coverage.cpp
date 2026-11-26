@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 #include "signal_coverage.h"
 #include <gdal.h>
 #include <ogrsf_frmts.h>

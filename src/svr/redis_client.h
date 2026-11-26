@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /**
  * redis_client.h - Redis 任务状态镜像（尽力而为，失败降级）
  */

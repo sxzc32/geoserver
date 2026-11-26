@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 #ifndef __SPATIAL_TIFF_INTEGRATION_H__
 #define __SPATIAL_TIFF_INTEGRATION_H__
 

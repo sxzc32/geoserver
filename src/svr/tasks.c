@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /**
  * tasks.c - 慢任务引擎：任务表 + 队列 + worker 线程池 + 全局计算锁
  *

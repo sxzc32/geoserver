@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /**
  * dem_merge.c - DEM 高程融合：把矢量多边形区域的自定义高程写入栅格
  *

@@ -1,13 +1,15 @@
 # geos_svr 常驻服务主配置（key=value，'#' 为注释）
 # 中间件配置见同目录 db.cfg / redis.cfg / mqtt.cfg
+#
+# ★ 复制为本文件：cp etc/svr.cfg.example etc/svr.cfg
 
-# HTTP 监听端口（tools=8688 dtapp=8689 之后顺延，mifusvr=7795）
+# HTTP 监听端口（tools=8688 dtapp=8689 之后顺延）
 http_port=8690
-# 最大并发连接数（MHD 每连接一线程，连接级并发由该值约束）
+# 最大并发连接数（MHD 每连接一线程）
 conn_limit=64
-# 慢任务 worker 线程数（计算受全局计算锁串行化，加大仅提升排队吞吐）
+# 慢任务 worker 线程数
 workers=2
-# 内存任务表容量（环形复用：新任务可覆盖已结束任务记录）
+# 内存任务表容量（环形复用）
 task_max=256
 # 同步几何接口等待计算锁超时（秒），超时返回 503
 geo_wait=10

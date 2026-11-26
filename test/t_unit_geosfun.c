@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* libgeosfun 函数级单元测试（不经 HTTP，直接链接动态库）
  * 覆盖：真 3D 距离/长度/最近点、仿射变换（含段错误回归）、WKB 转换、
  *       frechet/hausdorff、周长等核心纯函数 */

@@ -1,0 +1,9 @@
+# Redis 客户端配置（可选：不配则不缓存任务状态）
+#
+# ★ 复制为本文件：cp etc/redis.cfg.example etc/redis.cfg
+
+host=127.0.0.1
+port=6379
+db=0
+timeout=10
+pswd=your_redis_password

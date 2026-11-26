@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* 测试 GET /api/geos/ping */
 #include <stdio.h>
 #include <stdlib.h>

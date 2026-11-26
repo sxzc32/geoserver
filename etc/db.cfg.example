@@ -1,9 +1,12 @@
 # 任务留档表 geos_tasks / geos_features 位于 public schema：
 # 建表 SQL 见 sql/geos_tables.sql（服务启动时 db.c 也会 IF NOT EXISTS 自动建表）；
 # PG15 收紧后 public 需 owner（app）显式授权：GRANT CREATE ON SCHEMA public TO dbapp
-hostaddr=172.1.1.254
+#
+# ★ 复制为本文件：cp etc/db.cfg.example etc/db.cfg
+
+hostaddr=127.0.0.1
 port=5432
 dbname=geoserver
 timeout=3
-user=dbapp
-pswd=dbapp@123
+user=your_db_user
+pswd=your_db_password

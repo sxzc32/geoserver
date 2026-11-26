@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* 测试 POST /api/geos/integrate（数据融合任务）：负例必测，正例依赖 data/spatial 现成文件 */
 #include "testlib.h"
 #include <dirent.h>

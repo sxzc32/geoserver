@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 #include "spatial_tiff_integration.h"
 #include <gdal.h>
 #include <ogrsf_frmts.h>

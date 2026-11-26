@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* geos_svr REST API 测试公共库：断言计数 + 轻量 JSON 取值 + 任务轮询
  * 环境变量 GEOS_URL 覆盖服务地址（默认 http://127.0.0.1:8690） */
 #ifndef TESTLIB_H

@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /**
  * redis_client.c - Redis 访问实现（任务状态镜像，互斥保护同步连接）
  */

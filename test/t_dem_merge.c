@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* 测试 POST /api/geos/dem_merge（DEM 高程融合）：对象/字符串两种 geojson 形式 + 负例 */
 #include "testlib.h"
 #include <dirent.h>

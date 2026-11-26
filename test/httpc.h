@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* 极简 HTTP/1.1 客户端（POSIX socket，无外部依赖）：geos_svr API 测试用
  * 仅支持 http://host:port 形式；响应按 Content-Length 或连接关闭读取（二进制安全） */
 #ifndef HTTPC_H

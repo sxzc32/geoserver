@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 -- geos_svr 建表 SQL（schema: public）
 --
 -- 与 src/svr/db.c 中 SCHEMA_SQL / FEATURES_SCHEMA_SQL 保持一致：

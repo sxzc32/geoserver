@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* 测试 POST /api/geos/coverage（异步覆盖计算全流程：提交→轮询→产物下载） */
 #include "testlib.h"
 #include <stdio.h>

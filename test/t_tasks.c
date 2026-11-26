@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* 测试任务查询接口：GET tasks / task/<id> / file / zip（负例 + 防目录逃逸） */
 #include "testlib.h"
 
