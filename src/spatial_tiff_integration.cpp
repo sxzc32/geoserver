@@ -383,7 +383,7 @@ static bool should_lift(float* orig_h, int idx,
                         double fill_value) {
     if (!orig_h) return true;                        /* 兜底：无脑覆盖 */
     float dem = orig_h[idx];
-    if (has_nd && dem == (float)nodata) return true; /* nodata 直接填 */
+    if (has_nd && dem == (float)nodata) return false; /* ★ nodata=地图外, 禁止写入 (方案 B) */
     if (fill_value > (double)dem) return true;       /* DEM 低 → 抬升 */
     return false;                                    /* DEM 高 → 保留 */
 }
