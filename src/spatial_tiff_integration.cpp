@@ -882,62 +882,49 @@ int integrate_geojson_with_tiff_fill(const char* geojson_path,
     
     fprintf(stderr, "  读取到 %d 个几何对象\n", num_geometries);
 
-    /* 需求 N: 矢量超出 DEM 边界时，以 DEM bbox 做 clip，
-     * 避免几何在 rasterize 时越界（buffer 截断虽已生效，但
-     * clip 可减少无意义计算并保证结果严格处于 DEM 范围内） */
+    /* 矢量超出 DEM 边界时，以 DEM bbox 做 clip
+     * ★ GEOSGeom_createPolyon(ring, NULL, 0) 在当前系统 libgeos_c.so 上
+     *   会产生 invalid poly 导致后续 GEOS API 崩溃，改用 GEOSGeomFromWKT 构造 */
     {
-        GEOSCoordSequence* bbox_seq = GEOSCoordSeq_create(5, 2);
-        if (bbox_seq) {
-            GEOSCoordSeq_setX(bbox_seq, 0, tiff->min_lon);
-            GEOSCoordSeq_setY(bbox_seq, 0, tiff->min_lat);
-            GEOSCoordSeq_setX(bbox_seq, 1, tiff->max_lon);
-            GEOSCoordSeq_setY(bbox_seq, 1, tiff->min_lat);
-            GEOSCoordSeq_setX(bbox_seq, 2, tiff->max_lon);
-            GEOSCoordSeq_setY(bbox_seq, 2, tiff->max_lat);
-            GEOSCoordSeq_setX(bbox_seq, 3, tiff->min_lon);
-            GEOSCoordSeq_setY(bbox_seq, 3, tiff->max_lat);
-            GEOSCoordSeq_setX(bbox_seq, 4, tiff->min_lon);
-            GEOSCoordSeq_setY(bbox_seq, 4, tiff->min_lat);
+        char wkt[256];
+        snprintf(wkt, sizeof(wkt),
+                 "POLYGON ((%.9f %.9f, %.9f %.9f, %.9f %.9f, %.9f %.9f, %.9f %.9f))",
+                 tiff->min_lon, tiff->min_lat,
+                 tiff->min_lon, tiff->max_lat,
+                 tiff->max_lon, tiff->max_lat,
+                 tiff->max_lon, tiff->min_lat,
+                 tiff->min_lon, tiff->min_lat);
+        GEOSGeometry* bbox_poly = GEOSGeomFromWKT(wkt);
+        if (!bbox_poly) {
+            fprintf(stderr, "WARN: bbox WKT 构造失败，跳过 clip\n");
+        } else {
+            int clipped_cnt = 0, out_cnt = 0;
+            for (int i = 0; i < num_geometries; i++) {
+                if (!geometries[i]) continue;
+                GEOSGeometry* env = GEOSEnvelope(geometries[i]);
+                int inside = 0;
+                if (env) {
+                    inside = GEOSCovers(bbox_poly, env);
+                    GEOSGeom_destroy(env);
+                }
+                if (inside) continue;   /* 完全在 TIFF 范围内，保持原样 */
 
-            GEOSGeometry* ring = GEOSGeom_createLinearRing(bbox_seq);
-            GEOSCoordSeq_destroy(bbox_seq);
-
-            if (ring) {
-                GEOSGeometry* bbox_poly = GEOSGeom_createPolygon(ring, NULL, 0);
-                /* ring 被 GEOSGeom_createPolygon 接管所有权，无需再 destroy */
-
-                if (bbox_poly) {
-                    int clipped_cnt = 0, out_cnt = 0;
-                    for (int i = 0; i < num_geometries; i++) {
-                        if (!geometries[i]) continue;
-
-                        /* 先做 Envelope 粗筛：完全在 bbox 内则无需 clip */
-                        GEOSGeometry* env = GEOSEnvelope(geometries[i]);
-                        int inside = 0;
-                        if (env) {
-                            inside = GEOSCovers(bbox_poly, env);
-                            GEOSGeom_destroy(env);
-                        }
-                        if (inside) continue;   /* 完全在 TIFF 范围内，保持原样 */
-
-                        GEOSGeometry* clipped = GEOSIntersection(geometries[i], bbox_poly);
-                        if (clipped && !GEOSisEmpty(clipped)) {
-                            GEOSGeom_destroy(geometries[i]);
-                            geometries[i] = clipped;
-                            clipped_cnt++;
-                        } else {
-                            /* 完全在 TIFF 范围外 → 丢弃 */
-                            if (clipped) GEOSGeom_destroy(clipped);
-                            GEOSGeom_destroy(geometries[i]);
-                            geometries[i] = NULL;
-                            out_cnt++;
-                        }
-                    }
-                    fprintf(stderr, "  已按 DEM 边界裁剪：clip=%d, out-of-extent=%d\n",
-                            clipped_cnt, out_cnt);
-                    GEOSGeom_destroy(bbox_poly);
+                GEOSGeometry* clipped = GEOSIntersection(geometries[i], bbox_poly);
+                if (clipped && !GEOSisEmpty(clipped)) {
+                    GEOSGeom_destroy(geometries[i]);
+                    geometries[i] = clipped;
+                    clipped_cnt++;
+                } else {
+                    /* 完全在 TIFF 范围外 → 丢弃 */
+                    if (clipped) GEOSGeom_destroy(clipped);
+                    GEOSGeom_destroy(geometries[i]);
+                    geometries[i] = NULL;
+                    out_cnt++;
                 }
             }
+            fprintf(stderr, "  已按 DEM 边界裁剪：clip=%d, out-of-extent=%d\n",
+                    clipped_cnt, out_cnt);
+            GEOSGeom_destroy(bbox_poly);
         }
     }
 
