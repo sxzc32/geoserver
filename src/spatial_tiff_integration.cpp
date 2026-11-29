@@ -373,6 +373,21 @@ static double clamp_fill_value(double v, GDALDataType t) {
     }
 }
 
+/* LIFT 模式判定（zcgeos tif_shp_fuse 默认策略）:
+ *   DEM nodata  →  直接用 fill_value
+ *   DEM < fill  →  抬升（用 fill_value）
+ *   DEM >= fill →  保留 DEM 原值（不写）
+ * orig_h==NULL 时退化为强制覆盖（兼容旧行为） */
+static bool should_lift(float* orig_h, int idx,
+                        int has_nd, double nodata,
+                        double fill_value) {
+    if (!orig_h) return true;                        /* 兜底：无脑覆盖 */
+    float dem = orig_h[idx];
+    if (has_nd && dem == (float)nodata) return true; /* nodata 直接填 */
+    if (fill_value > (double)dem) return true;       /* DEM 低 → 抬升 */
+    return false;                                    /* DEM 高 → 保留 */
+}
+
 static void store_pixel_value(unsigned char* base, size_t idx, double v, GDALDataType t) {
     switch (t) {
         case GDT_Byte:    ((unsigned char*)base)[idx] = (unsigned char)v; break;
@@ -456,6 +471,13 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
     unsigned char* buffer = (unsigned char*)CPLMalloc(buffer_size);
     memset(buffer, 0, buffer_size);
 
+    /* LIFT 模式 (zcgeos tif_shp_fuse 默认) 的原始 DEM 高度缓冲：
+     * 用 Float32 存 band 1 的原始值，写 fill_value 前做 max(DEM, fill) 比较
+     * NULL 时退化为强制覆盖（兼容旧行为） */
+    float* orig_h   = NULL;
+    int    has_nodata = 0;
+    double orig_nodata = 0.0;
+
     /* 需求 106（二次修复）：融合后矢量与 TIFF 非重叠区域高度异常——
      * 原实现底图全零，矢量仅覆盖重叠像素，非重叠区域丢失原 TIFF 数值。
      * 现先把原 TIFF 各波段读入缓冲作为底图，再在其上叠加矢量填充；
@@ -479,6 +501,24 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
                         GDALSetRasterNoDataValue(GDALGetRasterBand(hOutDS, band + 1), nd);
                     }
                 }
+            }
+            /* LIFT 模式：额外读 band 1 的 Float32 版本供 max(DEM, fill) 比较 */
+            orig_h = (float*)CPLMalloc((size_t)tiff->width * tiff->height * sizeof(float));
+            if (orig_h) {
+                GDALRasterBandH hB1 = GDALGetRasterBand(hSrcDS, 1);
+                if (hB1 && GDALRasterIO(hB1, GF_Read, 0, 0,
+                    tiff->width, tiff->height, orig_h,
+                    tiff->width, tiff->height, GDT_Float32, 0, 0) == CE_None) {
+                    has_nodata = 0;
+                    orig_nodata = GDALGetRasterNoDataValue(hB1, &has_nodata);
+                    fprintf(stderr, "LIFT 模式已载入 DEM 原始高度 Float32 (%dx%d, nodata=%d)\n",
+                            tiff->width, tiff->height, has_nodata);
+                } else {
+                    CPLFree(orig_h); orig_h = NULL;
+                    fprintf(stderr, "WARN: LIFT 模式 DEM Float32 读取失败，退化为强制覆盖\n");
+                }
+            } else {
+                fprintf(stderr, "WARN: LIFT 模式 orig_h 分配失败，退化为强制覆盖\n");
             }
             GDALClose(hSrcDS);
             fprintf(stderr, "已载入原 TIFF 底图数据（%dx%d, %d 波段），非重叠区域保持原值\n",
@@ -562,12 +602,15 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
                 int row = (int)floor((tiff->max_lat - lat) / (-adfGeoTransform[5]));
                 if (col >= 0 && col < tiff->width && row >= 0 && row < tiff->height) {
                     int idx = (row * tiff->width + col) * tiff->bands;
-                    store_pixel_value(buffer, idx, fill_value, out_type);
-                    if (tiff->bands >= 3) {
-                        store_pixel_value(buffer, idx + 1, 128, out_type);
-                        store_pixel_value(buffer, idx + 2, 64, out_type);
+                    int hk = row * tiff->width + col;
+                    if (should_lift(orig_h, hk, has_nodata, orig_nodata, fill_value)) {
+                        store_pixel_value(buffer, idx, fill_value, out_type);
+                        if (tiff->bands >= 3) {
+                            store_pixel_value(buffer, idx + 1, 128, out_type);
+                            store_pixel_value(buffer, idx + 2, 64, out_type);
+                        }
+                        filled_this++;
                     }
-                    filled_this++;
                 }
             }
         } else {
@@ -596,13 +639,16 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
 
                 if (is_inside) {
                     int idx = (y * tiff->width + x) * tiff->bands;
-                    store_pixel_value(buffer, idx, fill_value, out_type);
-                    if (tiff->bands >= 3) {
-                        store_pixel_value(buffer, idx + 1, 128, out_type);
-                        store_pixel_value(buffer, idx + 2, 64, out_type);
+                    int hk = y * tiff->width + x;
+                    if (should_lift(orig_h, hk, has_nodata, orig_nodata, fill_value)) {
+                        store_pixel_value(buffer, idx, fill_value, out_type);
+                        if (tiff->bands >= 3) {
+                            store_pixel_value(buffer, idx + 1, 128, out_type);
+                            store_pixel_value(buffer, idx + 2, 64, out_type);
+                        }
+                        filled_this++;
                     }
                     inside_count++;
-                    filled_this++;
                 }
             }
 
@@ -621,10 +667,13 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
 
                     if (is_inside) {
                         int idx = (y * tiff->width + x) * tiff->bands;
-                        store_pixel_value(buffer, idx, fill_value, out_type);
-                        if (tiff->bands >= 3) {
-                            store_pixel_value(buffer, idx + 1, 128, out_type);
-                            store_pixel_value(buffer, idx + 2, 64, out_type);
+                        int hk = y * tiff->width + x;
+                        if (should_lift(orig_h, hk, has_nodata, orig_nodata, fill_value)) {
+                            store_pixel_value(buffer, idx, fill_value, out_type);
+                            if (tiff->bands >= 3) {
+                                store_pixel_value(buffer, idx + 1, 128, out_type);
+                                store_pixel_value(buffer, idx + 2, 64, out_type);
+                            }
                         }
                     }
                 }
@@ -641,12 +690,15 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
             int row = (int)floor((tiff->max_lat - cy) / (-adfGeoTransform[5]));
             if (col >= 0 && col < tiff->width && row >= 0 && row < tiff->height) {
                 int idx = (row * tiff->width + col) * tiff->bands;
-                store_pixel_value(buffer, idx, fill_value, out_type);
-                if (tiff->bands >= 3) {
-                    store_pixel_value(buffer, idx + 1, 128, out_type);
-                    store_pixel_value(buffer, idx + 2, 64, out_type);
+                int hk = row * tiff->width + col;
+                if (should_lift(orig_h, hk, has_nodata, orig_nodata, fill_value)) {
+                    store_pixel_value(buffer, idx, fill_value, out_type);
+                    if (tiff->bands >= 3) {
+                        store_pixel_value(buffer, idx + 1, 128, out_type);
+                        store_pixel_value(buffer, idx + 2, 64, out_type);
+                    }
+                    filled_this++;
                 }
-                filled_this++;
             }
         }
 
@@ -660,6 +712,7 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
     /* 需求 106：所有要素均未覆盖任何像素（典型为矢量整体位于 TIFF
      * 地理范围之外）时判定整合失败，不再静默输出全零图 */
     if (filled_total == 0) {
+        CPLFree(orig_h);
         CPLFree(buffer);
         GDALClose(hOutDS);
         remove(output_image_path);
@@ -678,6 +731,7 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
                      (GSpacing)tiff->width * tiff->bands * type_sz);
     }
     
+    CPLFree(orig_h);
     CPLFree(buffer);
     GDALClose(hOutDS);
     
