@@ -741,6 +741,56 @@ int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
     return 0;
 }
 
+/* CLIP helper — 把矢量几何裁剪到 TIFF bbox 范围内
+ * 遍历 geometries[]，每个:
+ *   完全在 bbox 内 → 原样保留
+ *   部分超出        → GEOSIntersection 裁剪
+ *   完全超出        → GEOSGeom_destroy + geometries[i]=NULL
+ * 返回裁剪后的数量 (剩余非 NULL 几何数) */
+static int clip_geometries_to_tiff_bbox(GEOSGeometry** geometries, int num,
+                                        const tiff_config_t* tiff) {
+    char wkt[256];
+    snprintf(wkt, sizeof(wkt),
+             "POLYGON ((%.9f %.9f, %.9f %.9f, %.9f %.9f, %.9f %.9f, %.9f %.9f))",
+             tiff->min_lon, tiff->min_lat,
+             tiff->min_lon, tiff->max_lat,
+             tiff->max_lon, tiff->max_lat,
+             tiff->max_lon, tiff->min_lat,
+             tiff->min_lon, tiff->min_lat);
+    GEOSGeometry* bbox_poly = GEOSGeomFromWKT(wkt);
+    if (!bbox_poly) {
+        fprintf(stderr, "WARN: bbox WKT 构造失败，跳过 clip\n");
+        return num;
+    }
+    int clipped_cnt = 0, out_cnt = 0;
+    for (int i = 0; i < num; i++) {
+        if (!geometries[i]) continue;
+        GEOSGeometry* env = GEOSEnvelope(geometries[i]);
+        int inside = 0;
+        if (env) {
+            inside = GEOSCovers(bbox_poly, env);
+            GEOSGeom_destroy(env);
+        }
+        if (inside) continue;
+
+        GEOSGeometry* clipped = GEOSIntersection(geometries[i], bbox_poly);
+        if (clipped && !GEOSisEmpty(clipped)) {
+            GEOSGeom_destroy(geometries[i]);
+            geometries[i] = clipped;
+            clipped_cnt++;
+        } else {
+            if (clipped) GEOSGeom_destroy(clipped);
+            GEOSGeom_destroy(geometries[i]);
+            geometries[i] = NULL;
+            out_cnt++;
+        }
+    }
+    GEOSGeom_destroy(bbox_poly);
+    int remaining = num - out_cnt;
+    fprintf(stderr, "  已按 DEM 边界裁剪：clip=%d, out-of-extent=%d\n", clipped_cnt, out_cnt);
+    return remaining;
+}
+
 int integrate_shp_with_tiff(const char* shp_path,
                              const tiff_config_t* tiff,
                              const char* output_path,
@@ -765,6 +815,8 @@ int integrate_shp_with_tiff(const char* shp_path,
     }
     
     fprintf(stderr, "  读取到 %d 个几何对象\n", num_geometries);
+    num_geometries = clip_geometries_to_tiff_bbox(geometries, num_geometries, tiff);
+    fprintf(stderr, "  裁剪后剩余 %d 个几何对象\n", num_geometries);
     
     int ret = project_geometries_to_tiff(geometries, num_geometries, tiff, output_path);
     
@@ -818,6 +870,8 @@ int integrate_kml_with_tiff(const char* kml_path,
     }
     
     fprintf(stderr, "  读取到 %d 个几何对象\n", num_geometries);
+    num_geometries = clip_geometries_to_tiff_bbox(geometries, num_geometries, tiff);
+    fprintf(stderr, "  裁剪后剩余 %d 个几何对象\n", num_geometries);
     
     int ret = project_geometries_to_tiff(geometries, num_geometries, tiff, output_path);
     
@@ -881,60 +935,14 @@ int integrate_geojson_with_tiff_fill(const char* geojson_path,
     }
     
     fprintf(stderr, "  读取到 %d 个几何对象\n", num_geometries);
-
-    /* 矢量超出 DEM 边界时，以 DEM bbox 做 clip
-     * ★ GEOSGeom_createPolyon(ring, NULL, 0) 在当前系统 libgeos_c.so 上
-     *   会产生 invalid poly 导致后续 GEOS API 崩溃，改用 GEOSGeomFromWKT 构造 */
-    {
-        char wkt[256];
-        snprintf(wkt, sizeof(wkt),
-                 "POLYGON ((%.9f %.9f, %.9f %.9f, %.9f %.9f, %.9f %.9f, %.9f %.9f))",
-                 tiff->min_lon, tiff->min_lat,
-                 tiff->min_lon, tiff->max_lat,
-                 tiff->max_lon, tiff->max_lat,
-                 tiff->max_lon, tiff->min_lat,
-                 tiff->min_lon, tiff->min_lat);
-        GEOSGeometry* bbox_poly = GEOSGeomFromWKT(wkt);
-        if (!bbox_poly) {
-            fprintf(stderr, "WARN: bbox WKT 构造失败，跳过 clip\n");
-        } else {
-            int clipped_cnt = 0, out_cnt = 0;
-            for (int i = 0; i < num_geometries; i++) {
-                if (!geometries[i]) continue;
-                GEOSGeometry* env = GEOSEnvelope(geometries[i]);
-                int inside = 0;
-                if (env) {
-                    inside = GEOSCovers(bbox_poly, env);
-                    GEOSGeom_destroy(env);
-                }
-                if (inside) continue;   /* 完全在 TIFF 范围内，保持原样 */
-
-                GEOSGeometry* clipped = GEOSIntersection(geometries[i], bbox_poly);
-                if (clipped && !GEOSisEmpty(clipped)) {
-                    GEOSGeom_destroy(geometries[i]);
-                    geometries[i] = clipped;
-                    clipped_cnt++;
-                } else {
-                    /* 完全在 TIFF 范围外 → 丢弃 */
-                    if (clipped) GEOSGeom_destroy(clipped);
-                    GEOSGeom_destroy(geometries[i]);
-                    geometries[i] = NULL;
-                    out_cnt++;
-                }
-            }
-            fprintf(stderr, "  已按 DEM 边界裁剪：clip=%d, out-of-extent=%d\n",
-                    clipped_cnt, out_cnt);
-            GEOSGeom_destroy(bbox_poly);
-        }
+    num_geometries = clip_geometries_to_tiff_bbox(geometries, num_geometries, tiff);
+    fprintf(stderr, "  裁剪后剩余 %d 个几何对象\n", num_geometries);
+    if (num_geometries == 0) {
+        snprintf(result->status_message, sizeof(result->status_message),
+                "矢量几何均位于 TIFF 地理范围之外，无法融合");
+        return -2;
     }
-
-    /* 统计 clip 后仍存活的要素数，为 -2 返回值提供依据 */
-    int clipped_num = 0;
-    for (int i = 0; i < num_geometries; i++) {
-        if (geometries[i]) clipped_num++;
-    }
-    fprintf(stderr, "  裁剪后剩余 %d 个几何对象\n", clipped_num);
-
+    
     int ret = project_geometries_to_tiff_fill(geometries, num_geometries, tiff,
                                               output_path, fill_value);
     
@@ -946,12 +954,12 @@ int integrate_geojson_with_tiff_fill(const char* geojson_path,
     
     double end_time = get_time_ms();
     result->processing_time_ms = end_time - start_time;
-    result->num_features = clipped_num;
+    result->num_features = num_geometries;
     strncpy(result->output_path, output_path, sizeof(result->output_path) - 1);
     
     if (ret == 0) {
         snprintf(result->status_message, sizeof(result->status_message),
-                "GeoJSON 整合成功，处理 %d 个要素", clipped_num);
+                "GeoJSON 整合成功，处理 %d 个要素", num_geometries);
     } else if (ret == -2) {
         snprintf(result->status_message, sizeof(result->status_message),
                 "矢量几何均位于 TIFF 地理范围之外，无法融合");
@@ -987,6 +995,8 @@ int integrate_whitemodel_with_tiff(const white_model_config_t* model_config,
     }
     
     fprintf(stderr, "  读取到 %d 个几何对象\n", num_geometries);
+    num_geometries = clip_geometries_to_tiff_bbox(geometries, num_geometries, tiff);
+    fprintf(stderr, "  裁剪后剩余 %d 个几何对象\n", num_geometries);
     
     int ret = project_geometries_to_tiff(geometries, num_geometries, tiff, output_path);
     
