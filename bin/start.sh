@@ -28,7 +28,7 @@ env -i \
     HOME="$HOME" \
     PATH=/usr/local/bin:/usr/bin:/bin \
     LD_LIBRARY_PATH="$CLEAN_LD" \
-    nohup "$BIN" -c etc >> "$LOGDIR/geoserver.log" 2>&1 &
+    setsid nohup "$BIN" -c etc >> "$LOGDIR/geoserver.log" 2>&1 < /dev/null &
 
 echo $! > "$PIDFILE"
 sleep 1
