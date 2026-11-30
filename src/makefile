@@ -119,6 +119,8 @@ $(BIN_DIR):
 $(SVR_DIR)/%.o: $(SVR_DIR)/%.c
 	$(CC) $(SVR_INC) -c $< -o $@
 
+# 注意: 用 g++ 链接 — GEOS/GDAL 底层是 C++ 实现的，
+#       gcc 不会自动带 libstdc++，还需显式补 -lsqlite3（GDAL 运行时依赖）
 svr: $(SVR_OBJS) lib | $(BIN_DIR)
 	@echo "链接：$(SVR_BIN)"
-	gcc -g -m64 -o $(SVR_BIN) $(SVR_OBJS) $(LIB) $(SVR_LDPATH) $(SVR_LIBS) -fopenmp
+	g++ -g -m64 -o $(SVR_BIN) $(SVR_OBJS) $(LIB) $(SVR_LDPATH) $(SVR_LIBS) -fopenmp -lsqlite3 -L/usr/lib/x86_64-linux-gnu
