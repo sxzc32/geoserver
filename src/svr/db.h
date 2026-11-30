@@ -19,6 +19,8 @@ void db_close(void);
 /* 任务记录 upsert（按 task_id） */
 int  db_task_upsert(const GeoTask *t);
 char *db_task_list_json(void);   /* 任务历史列表（DB 全量，created_at 倒序，malloc），PG 不可用返回 NULL */
+int  db_task_delete(const char *task_id);   /* 0 成功, 1 不存在, -1 失败 */
+int  db_task_clear_all(void);               /* 0 成功, -1 失败 */
 
 
 /* ---------------- 空间对象留档（geos_features 表，CRUD 强制可用） ---------------- */

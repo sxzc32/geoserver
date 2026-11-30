@@ -766,3 +766,66 @@ char *task_list_json(void)
     free(arrs);
     return out;
 }
+
+/* 删除磁盘产物目录 */
+static void rm_task_output(const char *out_dir)
+{
+    if (!out_dir || !out_dir[0]) return;
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", out_dir);
+    int rc = system(cmd);
+    (void)rc;
+}
+
+int task_delete(const char *task_id)
+{
+    if (!task_id || !task_id[0]) return -1;
+
+    /* 1. 内存表里找 */
+    char out_dir[512] = {0};
+    pthread_mutex_lock(&g_tbl_lock);
+    for (int i = 0; i < g_tbl_cap; i++) {
+        if (g_tbl[i].id[0] && !strcmp(g_tbl[i].id, task_id)) {
+            snprintf(out_dir, sizeof(out_dir), "%s", g_tbl[i].out_dir);
+            g_tbl[i].id[0] = '\0';   /* 清空调用 */
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_tbl_lock);
+
+    /* 2. DB 删除 */
+    int db_rc = db_task_delete(task_id);
+
+    /* 3. 磁盘产物也删掉（如果 out_dir 未知就猜默认路径） */
+    if (!out_dir[0]) {
+        snprintf(out_dir, sizeof(out_dir), "%s/%s", g_cfg.output_dir, task_id);
+    }
+    rm_task_output(out_dir);
+
+    return db_rc;
+}
+
+int task_clear_all(void)
+{
+    /* 1. 清内存表 */
+    pthread_mutex_lock(&g_tbl_lock);
+    for (int i = 0; i < g_tbl_cap; i++) {
+        if (g_tbl[i].id[0] && g_tbl[i].status != TASK_RUNNING &&
+            g_tbl[i].status != TASK_PENDING) {
+            rm_task_output(g_tbl[i].out_dir);
+            g_tbl[i].id[0] = '\0';
+        }
+    }
+    pthread_mutex_unlock(&g_tbl_lock);
+
+    /* 2. DB 清空 */
+    int rc = db_task_clear_all();
+
+    /* 3. 兜底：删 output_dir 下所有子目录 */
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"/*", g_cfg.output_dir);
+    int s = system(cmd);
+    (void)s;
+
+    return rc;
+}

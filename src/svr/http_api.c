@@ -952,7 +952,13 @@ static enum MHD_Result route(struct MHD_Connection *conn, const char *url,
             if (is_post || !strcmp(method, "PUT")) return handle_feature_update(conn, fid, body);
             if (!strcmp(method, "DELETE")) return handle_feature_delete(conn, fid);
         }
-        if (is_get && !strncmp(url, "/api/geos/task/", 15)) {
+        /* DELETE /api/geos/tasks → 清空全部任务 */
+        if (!strcmp(url, "/api/geos/tasks") && !strcmp(method, "DELETE")) {
+            int rc = task_clear_all();
+            if (rc == 0) return send_json_copy(conn, 200, "{\"ok\":1}");
+            return send_error(conn, 500, "task clear failed");
+        }
+        if (!strncmp(url, "/api/geos/task/", 15)) {
             const char *tid = url + 15;
             const char *slash = strchr(tid, '/');
             char id[64];
@@ -960,6 +966,15 @@ static enum MHD_Result route(struct MHD_Connection *conn, const char *url,
             if (n >= sizeof(id)) n = sizeof(id) - 1;
             memcpy(id, tid, n);
             id[n] = '\0';
+            if (!slash) {
+                if (is_get) return handle_task_get(conn, id);
+                if (!strcmp(method, "DELETE")) {
+                    int rc = task_delete(id);
+                    if (rc == 0) return send_json_copy(conn, 200, "{\"ok\":1}");
+                    if (rc == 1) return send_error(conn, 404, "task not found");
+                    return send_error(conn, 500, "task delete failed");
+                }
+            }
             if (!slash) return handle_task_get(conn, id);
             if (!strcmp(slash, "/zip")) return handle_task_zip(conn, id);
             if (!strncmp(slash, "/file", 5)) return handle_task_file(conn, id);

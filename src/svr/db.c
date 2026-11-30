@@ -136,8 +136,7 @@ char *db_task_list_json(void)
         cJSON *o = cJSON_CreateObject();
         cJSON_AddStringToObject(o, "task_id", PQgetvalue(r, i, 0));
         cJSON_AddStringToObject(o, "type", PQgetvalue(r, i, 1));
-        cJSON_AddStringToObject(o, "status", PQgetvalue(r, i, 2));
-        cJSON_AddNumberToObject(o, "elapsed_ms", strtod(PQgetvalue(r, i, 3), NULL));
+        cJSON_AddStringToObject(o, "status", PQgetvalue(r, i, 2));        cJSON_AddNumberToObject(o, "elapsed_ms", strtod(PQgetvalue(r, i, 3), NULL));
         cJSON_AddNumberToObject(o, "created_at",
                                 (double)strtoll(PQgetvalue(r, i, 4), NULL, 10));
         cJSON_AddItemToArray(arr, o);
@@ -147,6 +146,36 @@ char *db_task_list_json(void)
     char *s = cJSON_PrintUnformatted(arr);
     cJSON_Delete(arr);
     return s ? s : strdup("[]");
+}
+
+/* 删除单个任务记录（按 task_id）。返回: 0 成功, 1 不存在, -1 失败 */
+int db_task_delete(const char *task_id)
+{
+    pthread_mutex_lock(&g_lock);
+    if (ensure_conn_locked() != 0) { pthread_mutex_unlock(&g_lock); return -1; }
+    const char *sql = "DELETE FROM geos_tasks WHERE task_id = $1";
+    const char *pv[1] = { task_id };
+    PGresult *r = PQexecParams(g_conn, sql, 1, NULL, pv, NULL, NULL, 0);
+    if (PQresultStatus(r) != PGRES_COMMAND_OK) {
+        fprintf(stderr, "[db] 任务删除失败: %s\n", PQresultErrorMessage(r));
+        PQclear(r); pthread_mutex_unlock(&g_lock); return -1;
+    }
+    int affected = atoi(PQcmdTuples(r));
+    PQclear(r); pthread_mutex_unlock(&g_lock);
+    return affected > 0 ? 0 : 1;
+}
+
+/* 清空所有任务记录。返回: 0 成功, -1 失败 */
+int db_task_clear_all(void)
+{
+    pthread_mutex_lock(&g_lock);
+    if (ensure_conn_locked() != 0) { pthread_mutex_unlock(&g_lock); return -1; }
+    const char *sql = "DELETE FROM geos_tasks";
+    PGresult *r = PQexec(g_conn, sql);
+    int rc = (PQresultStatus(r) == PGRES_COMMAND_OK) ? 0 : -1;
+    if (rc != 0) fprintf(stderr, "[db] 任务清空失败: %s\n", PQresultErrorMessage(r));
+    PQclear(r); pthread_mutex_unlock(&g_lock);
+    return rc;
 }
 
 /* ================= 空间对象留档（geos_features） ================= */

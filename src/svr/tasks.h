@@ -56,6 +56,11 @@ char *task_detail_json(const char *id);
 /* 最近任务列表 JSON（malloc，调用者 free），形如 {"tasks":[...]} */
 char *task_list_json(void);
 
+/* 删除/清空任务记录（DB + 内存表双重清理），同时删除磁盘产物
+ * 返回: 0 成功, 1 不存在, -1 失败 */
+int  task_delete(const char *task_id);
+int  task_clear_all(void);
+
 /*
  * 全局计算锁：libgeosfun 基于 GEOS 全局上下文（非可重入），
  * 所有触碰该上下文的库调用必须持锁，保证并发安全。
