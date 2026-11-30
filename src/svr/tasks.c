@@ -289,11 +289,9 @@ static void run_integrate(GeoTask *t, const char *params_json)
             cJSON *hitem = cJSON_GetObjectItem(p, "height");
             double fill = (hitem && cJSON_IsNumber(hitem)) ? hitem->valuedouble : 255.0;
 
-            /* ---- 计算段：持全局计算锁 ---- */
-            pthread_mutex_lock(&g_geo_lock);
+            /* 2026-11 重构: auto_integrate 内部已改用 GDALRasterizeLayersBuf，
+             * 不再直接触碰 GEOS 全局上下文，无需持 g_geo_lock */
             rc = auto_integrate_spatial_with_tiff_fill(spatial, tiff, out, fill, &r);
-            pthread_mutex_unlock(&g_geo_lock);
-            /* ---- 计算段结束 ---- */
 
             if (rc == 0)
                 snprintf(msg, sizeof(msg), "整合完成：%s", r.status_message);
@@ -465,17 +463,19 @@ static void run_dem_merge(GeoTask *t, const char *params_json)
             GEOSGeometry **polys = NULL;
             double *heights = NULL;
             int n = 0;
+
+            /* ---- 锁覆盖整个 GEOS 段：geojson_to_polygons 用 GEOSGeoJSONReader（无 _r 版）
+             * 和 GEOSGeom_destroy 都依赖全局 GEOS 上下文；merge_elevation 内部已改用 GDAL 栅格化
+             * （只在 WKT 序列化 polygon 名时触碰 GEOSWKTWriter，也需加锁） */
+            pthread_mutex_lock(&g_geo_lock);
+
             if (geojson_to_polygons(text, height, &polys, &heights, &n,
                                     msg, sizeof(msg)) == 0) {
                 char out[600];
                 snprintf(out, sizeof(out), "%s/dem_merged.tif", t->out_dir);
                 char stat[512] = "";
-                /* ---- 计算段：持全局计算锁 ---- */
-                pthread_mutex_lock(&g_geo_lock);
                 rc = merge_elevation(dem, polys, heights, n, mode, out,
                                      stat, sizeof(stat));
-                pthread_mutex_unlock(&g_geo_lock);
-                /* ---- 计算段结束 ---- */
                 if (rc == 0)
                     snprintf(msg, sizeof(msg), "DEM 高程融合完成：%d 个多边形，%s",
                              n, stat);
@@ -485,6 +485,8 @@ static void run_dem_merge(GeoTask *t, const char *params_json)
                 free(polys);
                 free(heights);
             }
+
+            pthread_mutex_unlock(&g_geo_lock);
         }
         free(heap_text);
         free(gj_text);

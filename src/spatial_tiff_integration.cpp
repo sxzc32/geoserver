@@ -6,6 +6,8 @@
 
 #include "spatial_tiff_integration.h"
 #include <gdal.h>
+#include <gdal_alg.h>
+#include <ogr_srs_api.h>
 #include <ogrsf_frmts.h>
 #include <cstdio>
 #include <cstdlib>
@@ -400,680 +402,427 @@ static void store_pixel_value(unsigned char* base, size_t idx, double v, GDALDat
     }
 }
 
-int project_geometries_to_tiff(GEOSGeometry** geometries,
-                                int num_geometries,
-                                const tiff_config_t* tiff,
-                                const char* output_image_path) {
-    /* 历史行为：默认填充值 255（geosview 数据融合高度需求 89 保持兼容） */
-    return project_geometries_to_tiff_fill(geometries, num_geometries, tiff,
-                                           output_image_path, 255.0);
-}
+/* ==========================================================================
+ * GDAL 栅格化融合（替代旧的逐像素 GEOSContains 路径）
+ *
+ * 设计思路:
+ *   旧路径：OGR → GEOSGeometry[] → 逐像素 GEOSContains → 合成（慢 + 全局锁）
+ *   新路径：OGR → OGRLayer → GDALRasterizeLayersBuf 生成 mask → 合成
+ *
+ * 新路径的优势:
+ *   1. 0 次 GEOS 调用 — 直接干掉全局 g_geo_lock
+ *   2. 多任务完全并行（GDALRasterizeLayersBuf 进程级安全）
+ *   3. GDAL 自动按 SRS 对齐坐标系（旧路径不做 transform）
+ *   4. GDAL 内部已有 OpenMP 栅格化
+ *   5. 点/线/面/多点统一处理（旧路径要分 POINT 专门路径）
+ *   6. 代码量从 ~650 行减少到 ~180 行
+ * ========================================================================== */
 
-/* 带 fill_value 版本：矢量范围内像素以指定值填充（单波段；多波段仍为高亮 RGB） */
-int project_geometries_to_tiff_fill(GEOSGeometry** geometries,
-                                int num_geometries,
-                                const tiff_config_t* tiff,
-                                const char* output_image_path,
-                                double fill_value) {
-    if (!geometries || !tiff || !output_image_path) return -1;
-    
-    if (tiff->width <= 0 || tiff->height <= 0 || tiff->bands <= 0) {
-        fprintf(stderr, "TIFF 参数无效：%dx%d, bands=%d\n", tiff->width, tiff->height, tiff->bands);
+/* 把 OGR layer 栅格化成二值 mask（polygon 内像素 = 1.0f，外 = 0） */
+static int rasterize_layer_to_mask(OGRLayerH layer,
+                                   int W, int H,
+                                   const char* tif_proj,
+                                   const double gt_const[6],
+                                   float* mask, const char* label) {
+    /* GDAL 期望非 const — 拷贝一份 */
+    double gt[6]; memcpy(gt, gt_const, sizeof(gt));
+    char *opts[] = { (char*)"ALL_TOUCHED=TRUE", NULL };
+    CPLErr err = GDALRasterizeLayersBuf(
+        mask, W, H, GDT_Float32,
+        (int)sizeof(float), (int)(W * sizeof(float)),
+        1, &layer,
+        tif_proj, gt,
+        NULL, NULL,
+        1.0,
+        opts, NULL, NULL);
+    if (err != CE_None) {
+        fprintf(stderr, "ERROR: %s GDALRasterizeLayersBuf 失败 (err=%d, %s)\n",
+                label, err, CPLGetLastErrorMsg());
         return -1;
     }
-    
-    GDALDataType out_type = (tiff->data_type >= GDT_Byte && tiff->data_type <= GDT_Float64)
-                                ? (GDALDataType)tiff->data_type : GDT_Byte;
-    size_t type_sz = ((size_t)GDALGetDataTypeSize(out_type) + 7) / 8;
-
-    size_t buffer_size = (size_t)tiff->width * tiff->height * tiff->bands * type_sz;
-    if (buffer_size > (size_t)2 * 1024 * 1024 * 1024) {
-        fprintf(stderr, "TIFF 缓冲区过大 (%zu MB)，超过 2GB 限制\n", buffer_size / (1024 * 1024));
-        return -1;
-    }
-    
-    GDALAllRegister();
-    
-    const char* driver_name = "GTiff";
-    GDALDriverH hDriver = GDALGetDriverByName(driver_name);
-    if (!hDriver) {
-        fprintf(stderr, "GDAL GTiff 驱动不可用\n");
-        return -1;
-    }
-    
-    char** papszOptions = NULL;
-    papszOptions = CSLSetNameValue(papszOptions, "INTERLEAVE", "PIXEL");
-    
-    GDALDatasetH hOutDS = GDALCreate(hDriver, output_image_path,
-                                      tiff->width, tiff->height, tiff->bands,
-                                      out_type, papszOptions);
-    CSLDestroy(papszOptions);
-    
-    if (!hOutDS) {
-        fprintf(stderr, "无法创建输出 TIFF：%s\n", output_image_path);
-        return -1;
-    }
-    
-    double adfGeoTransform[6];
-    if (tiff->has_geotransform) {
-        memcpy(adfGeoTransform, tiff->geotransform, sizeof(adfGeoTransform));
-    } else {
-        adfGeoTransform[0] = tiff->min_lon;
-        adfGeoTransform[1] = (tiff->max_lon - tiff->min_lon) / tiff->width;
-        adfGeoTransform[2] = 0;
-        adfGeoTransform[3] = tiff->max_lat;
-        adfGeoTransform[4] = 0;
-        adfGeoTransform[5] = (tiff->min_lat - tiff->max_lat) / tiff->height;
-    }
-    GDALSetGeoTransform(hOutDS, adfGeoTransform);
-    GDALSetProjection(hOutDS, tiff->projection);
-    
-    unsigned char* buffer = (unsigned char*)CPLMalloc(buffer_size);
-    memset(buffer, 0, buffer_size);
-
-    /* LIFT 模式 (zcgeos tif_shp_fuse 默认) 的原始 DEM 高度缓冲：
-     * 用 Float32 存 band 1 的原始值，写 fill_value 前做 max(DEM, fill) 比较
-     * NULL 时退化为强制覆盖（兼容旧行为） */
-    float* orig_h   = NULL;
-    int    has_nodata = 0;
-    double orig_nodata = 0.0;
-
-    /* 需求 106（二次修复）：融合后矢量与 TIFF 非重叠区域高度异常——
-     * 原实现底图全零，矢量仅覆盖重叠像素，非重叠区域丢失原 TIFF 数值。
-     * 现先把原 TIFF 各波段读入缓冲作为底图，再在其上叠加矢量填充；
-     * 原 TIFF 读取失败时退化为原有的全零底图行为 */
-    {
-        GDALDatasetH hSrcDS = tiff->tiff_path[0] ? GDALOpen(tiff->tiff_path, GA_ReadOnly) : NULL;
-        if (hSrcDS) {
-            for (int band = 0; band < tiff->bands; band++) {
-                GDALRasterBandH hSrcBand = GDALGetRasterBand(hSrcDS, band + 1);
-                if (!hSrcBand) continue;
-                if (GDALRasterIO(hSrcBand, GF_Read, 0, 0, tiff->width, tiff->height,
-                                 buffer + band * type_sz, tiff->width, tiff->height, out_type,
-                                 (GSpacing)tiff->bands * type_sz,
-                                 (GSpacing)tiff->width * tiff->bands * type_sz) != CE_None) {
-                    fprintf(stderr, "读取原 TIFF 第 %d 波段失败，该波段底图保持 0\n", band + 1);
-                }
-                {
-                    int has_nd = 0;
-                    double nd = GDALGetRasterNoDataValue(hSrcBand, &has_nd);
-                    if (has_nd) {
-                        GDALSetRasterNoDataValue(GDALGetRasterBand(hOutDS, band + 1), nd);
-                    }
-                }
-            }
-            /* LIFT 模式：额外读 band 1 的 Float32 版本供 max(DEM, fill) 比较 */
-            orig_h = (float*)CPLMalloc((size_t)tiff->width * tiff->height * sizeof(float));
-            if (orig_h) {
-                GDALRasterBandH hB1 = GDALGetRasterBand(hSrcDS, 1);
-                if (hB1 && GDALRasterIO(hB1, GF_Read, 0, 0,
-                    tiff->width, tiff->height, orig_h,
-                    tiff->width, tiff->height, GDT_Float32, 0, 0) == CE_None) {
-                    has_nodata = 0;
-                    orig_nodata = GDALGetRasterNoDataValue(hB1, &has_nodata);
-                    fprintf(stderr, "LIFT 模式已载入 DEM 原始高度 Float32 (%dx%d, nodata=%d)\n",
-                            tiff->width, tiff->height, has_nodata);
-                } else {
-                    CPLFree(orig_h); orig_h = NULL;
-                    fprintf(stderr, "WARN: LIFT 模式 DEM Float32 读取失败，退化为强制覆盖\n");
-                }
-            } else {
-                fprintf(stderr, "WARN: LIFT 模式 orig_h 分配失败，退化为强制覆盖\n");
-            }
-            GDALClose(hSrcDS);
-            fprintf(stderr, "已载入原 TIFF 底图数据（%dx%d, %d 波段），非重叠区域保持原值\n",
-                    tiff->width, tiff->height, tiff->bands);
-        } else {
-            fprintf(stderr, "无法打开原 TIFF（%s）读取底图数据，非重叠区域将保持 0\n",
-                    tiff->tiff_path[0] ? tiff->tiff_path : "(空路径)");
-        }
-    }
-
-    /* 需求 89/106：填充值钳制到输出像素类型可表示范围（超限取模会得到无意义值） */
-    fill_value = clamp_fill_value(fill_value, out_type);
-    
-    /* 需求 106：统计实际填充像素数与范围外要素数，防止静默产出全零图 */
-    long filled_total = 0;
-    int out_of_extent = 0;
-
-    for (int i = 0; i < num_geometries; i++) {
-        if (!geometries[i]) continue;
-
-        const GEOSGeometry* geom = geometries[i];
-        GEOSGeometry* envelope = GEOSEnvelope(geom);
-
-        /* GEOSEnvelope 返回的是 Polygon，GEOSGeom_getCoordSeq 仅对点/线
-         * 合法（对 Polygon 返回 NULL → getSize 段错误，曾致整个服务崩溃）；
-         * 必须先取外环再取坐标序列。 */
-        const GEOSGeometry* env_ring = GEOSGetExteriorRing(envelope);
-        const GEOSCoordSequence* env_seq = env_ring ? GEOSGeom_getCoordSeq(env_ring) : NULL;
-        unsigned int env_size = 0;
-        if (env_seq) GEOSCoordSeq_getSize(env_seq, &env_size);
-        
-        double min_x, min_y, max_x, max_y;
-        min_x = max_x = min_y = max_y = 0;
-        
-        if (env_size >= 4) {
-            GEOSCoordSeq_getX(env_seq, 0, &min_x);
-            GEOSCoordSeq_getY(env_seq, 0, &min_y);
-            for (unsigned int k = 1; k < env_size; k++) {
-                double x, y;
-                GEOSCoordSeq_getX(env_seq, k, &x);
-                GEOSCoordSeq_getY(env_seq, k, &y);
-                if (x < min_x) min_x = x;
-                if (x > max_x) max_x = x;
-                if (y < min_y) min_y = y;
-                if (y > max_y) max_y = y;
-            }
-        }
-        
-        GEOSGeom_destroy(envelope);
-
-        /* 需求 106：几何与 TIFF 地理范围完全不相交时跳过并计数，
-         * 避免静默产出全零图还报成功。
-         * 注意点要素的 GEOSEnvelope 返回 POINT（无外环，env_size<4），
-         * 此时不能据此判范围外，由下方点路径逐点做边界判定 */
-        if (env_size >= 4 &&
-            (max_x < tiff->min_lon || min_x > tiff->max_lon ||
-             max_y < tiff->min_lat || min_y > tiff->max_lat)) {
-            out_of_extent++;
-            continue;
-        }
-
-        int filled_this = 0;
-
-        /* 需求 106：点/多点按坐标直接反算像素填充。
-         * 原逐像素判定用「像素左上角点 vs 几何」，点要素必须与某像素
-         * 角点坐标完全一致才命中——实际上几乎永远无法命中（全零图） */
-        int gtype = GEOSGeomTypeId(geom);
-        if (gtype == GEOS_POINT || gtype == GEOS_MULTIPOINT) {
-            int npts = (gtype == GEOS_POINT) ? 1
-                       : GEOSGetNumGeometries(geom);
-            for (int p = 0; p < npts; p++) {
-                const GEOSGeometry* pt = (gtype == GEOS_POINT)
-                    ? geom : GEOSGetGeometryN(geom, p);
-                if (!pt) continue;
-                const GEOSCoordSequence* pcs = GEOSGeom_getCoordSeq(pt);
-                if (!pcs) continue;
-                double lon, lat;
-                GEOSCoordSeq_getX(pcs, 0, &lon);
-                GEOSCoordSeq_getY(pcs, 0, &lat);
-                int col = (int)floor((lon - tiff->min_lon) / adfGeoTransform[1]);
-                int row = (int)floor((tiff->max_lat - lat) / (-adfGeoTransform[5]));
-                if (col >= 0 && col < tiff->width && row >= 0 && row < tiff->height) {
-                    int idx = (row * tiff->width + col) * tiff->bands;
-                    int hk = row * tiff->width + col;
-                    if (should_lift(orig_h, hk, has_nodata, orig_nodata, fill_value)) {
-                        store_pixel_value(buffer, idx, fill_value, out_type);
-                        if (tiff->bands >= 3) {
-                            store_pixel_value(buffer, idx + 1, 128, out_type);
-                            store_pixel_value(buffer, idx + 2, 64, out_type);
-                        }
-                        filled_this++;
-                    }
-                }
-            }
-        } else {
-        int x_min = (int)((min_x - tiff->min_lon) / adfGeoTransform[1]);
-        int y_min = (int)((max_y - tiff->max_lat) / adfGeoTransform[5]);
-        int x_max = (int)((max_x - tiff->min_lon) / adfGeoTransform[1]);
-        int y_max = (int)((min_y - tiff->max_lat) / adfGeoTransform[5]);
-
-        x_min = std::max(0, x_min);
-        y_min = std::max(0, y_min);
-        x_max = std::min(tiff->width - 1, x_max);
-        y_max = std::min(tiff->height - 1, y_max);
-
-        for (int y = y_min; y <= y_max; y++) {
-            int inside_count = 0;
-            for (int x = x_min; x <= x_max; x++) {
-                /* 需求 106：测试点改用像素中心（原为左上角，整体偏移半个像素） */
-                double lon = tiff->min_lon + (x + 0.5) * adfGeoTransform[1];
-                double lat = tiff->max_lat + (y + 0.5) * adfGeoTransform[5];
-
-                GEOSGeometry* point = GEOSGeom_createPointFromXY(lon, lat);
-                if (!point) continue;
-
-                char is_inside = GEOSContains(geom, point) || GEOSWithin(point, geom);
-                GEOSGeom_destroy(point);
-
-                if (is_inside) {
-                    int idx = (y * tiff->width + x) * tiff->bands;
-                    int hk = y * tiff->width + x;
-                    if (should_lift(orig_h, hk, has_nodata, orig_nodata, fill_value)) {
-                        store_pixel_value(buffer, idx, fill_value, out_type);
-                        if (tiff->bands >= 3) {
-                            store_pixel_value(buffer, idx + 1, 128, out_type);
-                            store_pixel_value(buffer, idx + 2, 64, out_type);
-                        }
-                        filled_this++;
-                    }
-                    inside_count++;
-                }
-            }
-
-            if (inside_count == 0 && x_max - x_min > 2) {
-                int step = (x_max - x_min) / 4;
-                if (step < 1) step = 1;
-                for (int x = x_min; x <= x_max; x += step) {
-                    double lon = tiff->min_lon + (x + 0.5) * adfGeoTransform[1];
-                    double lat = tiff->max_lat + (y + 0.5) * adfGeoTransform[5];
-
-                    GEOSGeometry* point = GEOSGeom_createPointFromXY(lon, lat);
-                    if (!point) continue;
-
-                    char is_inside = GEOSContains(geom, point) || GEOSWithin(point, geom);
-                    GEOSGeom_destroy(point);
-
-                    if (is_inside) {
-                        int idx = (y * tiff->width + x) * tiff->bands;
-                        int hk = y * tiff->width + x;
-                        if (should_lift(orig_h, hk, has_nodata, orig_nodata, fill_value)) {
-                            store_pixel_value(buffer, idx, fill_value, out_type);
-                            if (tiff->bands >= 3) {
-                                store_pixel_value(buffer, idx + 1, 128, out_type);
-                                store_pixel_value(buffer, idx + 2, 64, out_type);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        }
-
-        /* 需求 106：范围相交但逐像素判定零命中（如亚像素小面/细线）时，
-         * 以包络中心所在像素兜底，保证范围内要素至少落到一个像素 */
-        if (filled_this == 0) {
-            double cx = 0.5 * (min_x + max_x);
-            double cy = 0.5 * (min_y + max_y);
-            int col = (int)floor((cx - tiff->min_lon) / adfGeoTransform[1]);
-            int row = (int)floor((tiff->max_lat - cy) / (-adfGeoTransform[5]));
-            if (col >= 0 && col < tiff->width && row >= 0 && row < tiff->height) {
-                int idx = (row * tiff->width + col) * tiff->bands;
-                int hk = row * tiff->width + col;
-                if (should_lift(orig_h, hk, has_nodata, orig_nodata, fill_value)) {
-                    store_pixel_value(buffer, idx, fill_value, out_type);
-                    if (tiff->bands >= 3) {
-                        store_pixel_value(buffer, idx + 1, 128, out_type);
-                        store_pixel_value(buffer, idx + 2, 64, out_type);
-                    }
-                    filled_this++;
-                }
-            }
-        }
-
-        if (filled_this > 0) {
-            filled_total += filled_this;
-        } else {
-            out_of_extent++;
-        }
-    }
-
-    /* 需求 106：所有要素均未覆盖任何像素（典型为矢量整体位于 TIFF
-     * 地理范围之外）时判定整合失败，不再静默输出全零图 */
-    if (filled_total == 0) {
-        CPLFree(orig_h);
-        CPLFree(buffer);
-        GDALClose(hOutDS);
-        remove(output_image_path);
-        fprintf(stderr, "矢量几何均未落在 TIFF 地理范围内（范围外要素 %d 个），未生成融合数据\n",
-                out_of_extent);
-        return -2;
-    }
-
-    fprintf(stderr, "填充像素 %ld 个，范围外要素 %d 个\n", filled_total, out_of_extent);
-    
-    for (int band = 0; band < tiff->bands; band++) {
-        GDALRasterBandH hBand = GDALGetRasterBand(hOutDS, band + 1);
-        GDALRasterIO(hBand, GF_Write, 0, 0, tiff->width, tiff->height,
-                     buffer + band * type_sz, tiff->width, tiff->height, out_type,
-                     (GSpacing)tiff->bands * type_sz,
-                     (GSpacing)tiff->width * tiff->bands * type_sz);
-    }
-    
-    CPLFree(orig_h);
-    CPLFree(buffer);
-    GDALClose(hOutDS);
-    
-    fprintf(stderr, "整合结果已导出到：%s (%dx%d, %d bands, %s, 不压缩)\n",
-            output_image_path, tiff->width, tiff->height, tiff->bands,
-            GDALGetDataTypeName(out_type));
     return 0;
 }
 
-/* CLIP helper — 把矢量几何裁剪到 TIFF bbox 范围内
- * 遍历 geometries[]，每个:
- *   完全在 bbox 内 → 原样保留
- *   部分超出        → GEOSIntersection 裁剪
- *   完全超出        → GEOSGeom_destroy + geometries[i]=NULL
- * 返回裁剪后的数量 (剩余非 NULL 几何数) */
-static int clip_geometries_to_tiff_bbox(GEOSGeometry** geometries, int num,
-                                        const tiff_config_t* tiff) {
-    char wkt[256];
-    snprintf(wkt, sizeof(wkt),
-             "POLYGON ((%.9f %.9f, %.9f %.9f, %.9f %.9f, %.9f %.9f, %.9f %.9f))",
-             tiff->min_lon, tiff->min_lat,
-             tiff->min_lon, tiff->max_lat,
-             tiff->max_lon, tiff->max_lat,
-             tiff->max_lon, tiff->min_lat,
-             tiff->min_lon, tiff->min_lat);
-    GEOSGeometry* bbox_poly = GEOSGeomFromWKT(wkt);
-    if (!bbox_poly) {
-        fprintf(stderr, "WARN: bbox WKT 构造失败，跳过 clip\n");
-        return num;
-    }
-    int clipped_cnt = 0, out_cnt = 0;
-    for (int i = 0; i < num; i++) {
-        if (!geometries[i]) continue;
-        GEOSGeometry* env = GEOSEnvelope(geometries[i]);
-        int inside = 0;
-        if (env) {
-            inside = GEOSCovers(bbox_poly, env);
-            GEOSGeom_destroy(env);
-        }
-        if (inside) continue;
+/* 核心：用 GDALRasterizeLayersBuf 做空间数据与 TIFF 的栅格化融合
+ *
+ * 流程:
+ *   OGROpen(spatial) → GDALRasterizeLayersBuf 生成二值 mask
+ *   → GDALOpen(tiff) 读原始像素（保留 nodata、原始 dtype、原始投影）
+ *   → 逐像素合成（LIFT/FORCE 模式，保留旧逻辑的 nodata 跳过）
+ *   → CreateCopy 输出（保持原始 tiff 所有属性）
+ *
+ * 参数:
+ *   layer        : 栅格化用的 OGR layer（GDAL 自动处理 shp/kml/geojson 等格式）
+ *   tiff         : tiff_config，包含 tiff_path 等元信息
+ *   output_path  : 输出 tiff 路径
+ *   fill_value   : polygon 内要设的高度值（LIFT=max(orig,fill)，FORCE=fill）
+ *   force_mode   : 0=LIFT（只抬不压，默认），1=FORCE（强制覆盖）
+ *   result       : 输出状态
+ * 返回: 0 成功, -1 参数/IO 错误, -2 mask 全零（范围外）
+ */
+static int fuse_ogr_layer_with_tiff_fill(OGRLayerH layer,
+                                        const tiff_config_t* tiff,
+                                        const char* output_path,
+                                        double fill_value,
+                                        int force_mode,
+                                        integration_result_t* result) {
+    double start_ms = get_time_ms();
+    memset(result, 0, sizeof(*result));
+    snprintf(result->output_path, sizeof(result->output_path), "%s", output_path);
 
-        GEOSGeometry* clipped = GEOSIntersection(geometries[i], bbox_poly);
-        if (clipped && !GEOSisEmpty(clipped)) {
-            GEOSGeom_destroy(geometries[i]);
-            geometries[i] = clipped;
-            clipped_cnt++;
-        } else {
-            if (clipped) GEOSGeom_destroy(clipped);
-            GEOSGeom_destroy(geometries[i]);
-            geometries[i] = NULL;
-            out_cnt++;
-        }
-    }
-    GEOSGeom_destroy(bbox_poly);
-    int remaining = num - out_cnt;
-    fprintf(stderr, "  已按 DEM 边界裁剪：clip=%d, out-of-extent=%d\n", clipped_cnt, out_cnt);
-    return remaining;
-}
+    if (!layer || !tiff || !output_path || !result) return -1;
 
-int integrate_shp_with_tiff(const char* shp_path,
-                             const tiff_config_t* tiff,
-                             const char* output_path,
-                             integration_result_t* result) {
-    if (!shp_path || !tiff || !output_path || !result) return -1;
-    
-    double start_time = get_time_ms();
-    memset(result, 0, sizeof(integration_result_t));
-    
-    fprintf(stderr, "开始整合 Shapefile 与 TIFF...\n");
-    fprintf(stderr, "  Shapefile: %s\n", shp_path);
-    fprintf(stderr, "  TIFF: %s\n", tiff->tiff_path);
-    
-    GEOSGeometry* geometries[1024];
-    memset(geometries, 0, sizeof(geometries));
-    
-    int num_geometries = read_shapefile_geometries(shp_path, geometries, 1024);
-    if (num_geometries == 0) {
-        snprintf(result->status_message, sizeof(result->status_message),
-                "Shapefile 中未找到几何对象");
-        return -1;
-    }
-    
-    fprintf(stderr, "  读取到 %d 个几何对象\n", num_geometries);
-    num_geometries = clip_geometries_to_tiff_bbox(geometries, num_geometries, tiff);
-    fprintf(stderr, "  裁剪后剩余 %d 个几何对象\n", num_geometries);
-    
-    int ret = project_geometries_to_tiff(geometries, num_geometries, tiff, output_path);
-    
-    for (int i = 0; i < num_geometries; i++) {
-        if (geometries[i]) {
-            GEOSGeom_destroy(geometries[i]);
-        }
-    }
-    
-    double end_time = get_time_ms();
-    result->processing_time_ms = end_time - start_time;
-    result->num_features = num_geometries;
-    strncpy(result->output_path, output_path, sizeof(result->output_path) - 1);
-    
-    if (ret == 0) {
-        snprintf(result->status_message, sizeof(result->status_message),
-                "整合成功，处理 %d 个要素", num_geometries);
-        fprintf(stderr, "整合完成，耗时：%.2f ms\n", result->processing_time_ms);
-    } else if (ret == -2) {
-        snprintf(result->status_message, sizeof(result->status_message),
-                "矢量几何均位于 TIFF 地理范围之外，无法融合");
-    } else {
-        snprintf(result->status_message, sizeof(result->status_message),
-                "整合失败");
-    }
-    
-    return ret;
-}
+    GDALAllRegister();
 
-int integrate_kml_with_tiff(const char* kml_path,
-                             const tiff_config_t* tiff,
-                             const char* output_path,
-                             integration_result_t* result) {
-    if (!kml_path || !tiff || !output_path || !result) return -1;
-    
-    double start_time = get_time_ms();
-    memset(result, 0, sizeof(integration_result_t));
-    
-    fprintf(stderr, "开始整合 KML 与 TIFF...\n");
-    fprintf(stderr, "  KML: %s\n", kml_path);
-    fprintf(stderr, "  TIFF: %s\n", tiff->tiff_path);
-    
-    GEOSGeometry* geometries[1024];
-    memset(geometries, 0, sizeof(geometries));
-    
-    int num_geometries = read_kml_geometries(kml_path, geometries, 1024);
-    if (num_geometries == 0) {
-        snprintf(result->status_message, sizeof(result->status_message),
-                "KML 中未找到几何对象");
-        return -1;
+    /* --- 1. 打开原始 tiff --- */
+    GDALDatasetH ds = GDALOpen(tiff->tiff_path, GA_ReadOnly);
+    if (!ds) {
+        fprintf(stderr, "ERROR: GDALOpen %s 失败 (%s)\n", tiff->tiff_path, CPLGetLastErrorMsg());
+        return -3;
     }
-    
-    fprintf(stderr, "  读取到 %d 个几何对象\n", num_geometries);
-    num_geometries = clip_geometries_to_tiff_bbox(geometries, num_geometries, tiff);
-    fprintf(stderr, "  裁剪后剩余 %d 个几何对象\n", num_geometries);
-    
-    int ret = project_geometries_to_tiff(geometries, num_geometries, tiff, output_path);
-    
-    for (int i = 0; i < num_geometries; i++) {
-        if (geometries[i]) {
-            GEOSGeom_destroy(geometries[i]);
-        }
-    }
-    
-    double end_time = get_time_ms();
-    result->processing_time_ms = end_time - start_time;
-    result->num_features = num_geometries;
-    strncpy(result->output_path, output_path, sizeof(result->output_path) - 1);
-    
-    if (ret == 0) {
-        snprintf(result->status_message, sizeof(result->status_message),
-                "KML 整合成功，处理 %d 个要素", num_geometries);
-    } else if (ret == -2) {
-        snprintf(result->status_message, sizeof(result->status_message),
-                "矢量几何均位于 TIFF 地理范围之外，无法融合");
-    } else {
-        snprintf(result->status_message, sizeof(result->status_message),
-                "KML 整合失败");
-    }
-    
-    return ret;
-}
+    int W = GDALGetRasterXSize(ds);
+    int H = GDALGetRasterYSize(ds);
+    double gt[6]; GDALGetGeoTransform(ds, gt);
+    const char *tif_proj = GDALGetProjectionRef(ds);
+    GDALRasterBandH hBand = GDALGetRasterBand(ds, 1);
+    GDALDataType dtype = GDALGetRasterDataType(hBand);
+    int noflag = 0;
+    double nodata = GDALGetRasterNoDataValue(hBand, &noflag);
 
-int integrate_geojson_with_tiff(const char* geojson_path,
-                                 const tiff_config_t* tiff,
-                                 const char* output_path,
-                                 integration_result_t* result) {
-    /* 历史行为：默认填充值 255 */
-    return integrate_geojson_with_tiff_fill(geojson_path, tiff, output_path,
-                                            255.0, result);
-}
+    GDALDataType out_type = (dtype >= GDT_Byte && dtype <= GDT_Float64) ? dtype : GDT_Float32;
+    fill_value = clamp_fill_value(fill_value, out_type);
 
-/* 带 fill_value 版本（需求 89：geosview 数据融合矢量高度填充） */
-int integrate_geojson_with_tiff_fill(const char* geojson_path,
-                                 const tiff_config_t* tiff,
-                                 const char* output_path,
-                                 double fill_value,
-                                 integration_result_t* result) {
-    if (!geojson_path || !tiff || !output_path || !result) return -1;
-    
-    double start_time = get_time_ms();
-    memset(result, 0, sizeof(integration_result_t));
-    
-    fprintf(stderr, "开始整合 GeoJSON 与 TIFF...\n");
-    fprintf(stderr, "  GeoJSON: %s\n", geojson_path);
-    fprintf(stderr, "  TIFF: %s\n", tiff->tiff_path);
-    
-    GEOSGeometry* geometries[1024];
-    memset(geometries, 0, sizeof(geometries));
-    
-    int num_geometries = read_geojson_geometries(geojson_path, geometries, 1024);
-    if (num_geometries == 0) {
-        snprintf(result->status_message, sizeof(result->status_message),
-                "GeoJSON 中未找到几何对象");
-        return -1;
+    size_t npix = (size_t)W * (size_t)H;
+    size_t float_bytes = npix * sizeof(float);
+
+    /* --- 2. 栅格化 layer → 二值 mask --- */
+    float *mask = (float*)calloc(npix, sizeof(float));
+    if (!mask) { GDALClose(ds); return -4; }
+
+    OGREnvelope env;
+    OGR_L_GetExtent(layer, &env, TRUE);
+    fprintf(stderr, "[fuse] layer bbox: (%.6f, %.6f) - (%.6f, %.6f)\n",
+            env.MinX, env.MinY, env.MaxX, env.MaxY);
+    fprintf(stderr, "[fuse] tiff bbox:  (%.6f, %.6f) - (%.6f, %.6f)\n",
+            gt[0], gt[3] + gt[5] * H, gt[0] + gt[1] * W, gt[3]);
+
+    if (rasterize_layer_to_mask(layer, W, H, tif_proj, gt, mask, "layer") != 0) {
+        free(mask); GDALClose(ds);
+        return -5;
     }
-    
-    fprintf(stderr, "  读取到 %d 个几何对象\n", num_geometries);
-    num_geometries = clip_geometries_to_tiff_bbox(geometries, num_geometries, tiff);
-    fprintf(stderr, "  裁剪后剩余 %d 个几何对象\n", num_geometries);
-    if (num_geometries == 0) {
+
+    /* 统计 mask 命中 */
+    size_t burned = 0;
+    for (size_t k = 0; k < npix; k++) if (mask[k] != 0) burned++;
+    fprintf(stderr, "[mask] burned pixels=%zu (%.3f%%)\n", burned, 100.0 * burned / npix);
+
+    /* mask 全零 → 范围外，失败返回 */
+    if (burned == 0) {
         snprintf(result->status_message, sizeof(result->status_message),
-                "矢量几何均位于 TIFF 地理范围之外，无法融合");
+                 "矢量几何均未落在 TIFF 地理范围内（GDAL mask 全零）");
+        free(mask); GDALClose(ds);
         return -2;
     }
-    
-    int ret = project_geometries_to_tiff_fill(geometries, num_geometries, tiff,
-                                              output_path, fill_value);
-    
-    for (int i = 0; i < num_geometries; i++) {
-        if (geometries[i]) {
-            GEOSGeom_destroy(geometries[i]);
+
+    /* --- 3. 读原始像素（Float32） --- */
+    float *orig = (float*)malloc(float_bytes);
+    float *out  = (float*)malloc(float_bytes);
+    if (!orig || !out) { free(mask); free(orig); free(out); GDALClose(ds); return -4; }
+
+    if (GDALRasterIO(hBand, GF_Read, 0, 0, W, H, orig, W, H, GDT_Float32, 0, 0) != CE_None) {
+        fprintf(stderr, "ERROR: GDALRasterIO read 失败 (%s)\n", CPLGetLastErrorMsg());
+        free(mask); free(orig); free(out); GDALClose(ds);
+        return -6;
+    }
+
+    /* --- 4. 逐像素合成（保留旧逻辑的 LIFT/FORCE/nodata 跳过） --- */
+    size_t cnt_poly = 0, cnt_lifted = 0, cnt_kept = 0, cnt_skip = 0;
+
+    if (force_mode) {
+        for (size_t k = 0; k < npix; k++) {
+            if (mask[k] != 0) {
+                if (noflag && orig[k] == nodata) {
+                    out[k] = orig[k];   /* nodata=地图外, 不填 */
+                    cnt_skip++;
+                } else {
+                    out[k] = (float)fill_value;
+                    cnt_poly++;
+                }
+            } else {
+                out[k] = orig[k];
+            }
+        }
+        fprintf(stderr, "[fuse] FORCE: polygon 内强制 fill=%g, 命中=%zu, nodata 跳过=%zu\n",
+                fill_value, cnt_poly, cnt_skip);
+    } else {
+        for (size_t k = 0; k < npix; k++) {
+            if (mask[k] != 0) {
+                cnt_poly++;
+                if (noflag && orig[k] == nodata) {
+                    out[k] = orig[k];   /* nodata 跳过 */
+                    cnt_skip++;
+                } else if (orig[k] < (float)fill_value) {
+                    out[k] = (float)fill_value;   /* 抬升 */
+                    cnt_lifted++;
+                } else {
+                    out[k] = orig[k];              /* 保留原始 */
+                    cnt_kept++;
+                }
+            } else {
+                out[k] = orig[k];
+            }
+        }
+        fprintf(stderr, "[fuse] LIFT: polygon=%zu  抬升=%zu  保留原始=%zu  nodata跳过=%zu\n",
+                cnt_poly, cnt_lifted, cnt_kept, cnt_skip);
+    }
+
+    /* --- 5. ConvertCopy 保持原始 dtype/压缩/GT/SRS，覆写 band 1 --- */
+    GDALDriverH drv = GDALGetDriverByName("GTiff");
+    if (!drv) { free(mask); free(orig); free(out); GDALClose(ds); return -7; }
+
+    GDALDatasetH dso = GDALCreateCopy(drv, output_path, ds, FALSE, NULL, NULL, NULL);
+    if (!dso) {
+        fprintf(stderr, "ERROR: GDALCreateCopy %s 失败 (%s)\n", output_path, CPLGetLastErrorMsg());
+        free(mask); free(orig); free(out); GDALClose(ds);
+        return -8;
+    }
+
+    /* dtype 转换（整型 round + 饱和） */
+    void *out_raw = NULL;
+    if (out_type == GDT_Float32) {
+        out_raw = out;
+    } else if (out_type == GDT_Float64) {
+        out_raw = malloc(npix * sizeof(double));
+        if (out_raw) for (size_t k = 0; k < npix; k++) ((double*)out_raw)[k] = (double)out[k];
+    } else {
+        out_raw = malloc(npix * GDALGetDataTypeSizeBytes(out_type));
+        if (out_raw) {
+            for (size_t k = 0; k < npix; k++) {
+                double v = (double)out[k];
+                switch (out_type) {
+                    case GDT_Byte:     ((uint8_t*)out_raw)[k]  = (uint8_t)(v > 255 ? 255 : (v < 0 ? 0 : v)); break;
+                    case GDT_UInt16:  ((uint16_t*)out_raw)[k] = (uint16_t)(v > 65535 ? 65535 : (v < 0 ? 0 : v)); break;
+                    case GDT_Int16:   ((int16_t*)out_raw)[k]  = (int16_t)(v > 32767 ? 32767 : (v < -32768 ? -32768 : (v >= 0 ? v + 0.5 : v - 0.5))); break;
+                    case GDT_UInt32:  ((uint32_t*)out_raw)[k] = (uint32_t)(v < 0 ? 0 : v); break;
+                    case GDT_Int32:   ((int32_t*)out_raw)[k]  = (int32_t)v; break;
+                    default: break;
+                }
+            }
         }
     }
-    
-    double end_time = get_time_ms();
-    result->processing_time_ms = end_time - start_time;
-    result->num_features = num_geometries;
-    strncpy(result->output_path, output_path, sizeof(result->output_path) - 1);
-    
-    if (ret == 0) {
-        snprintf(result->status_message, sizeof(result->status_message),
-                "GeoJSON 整合成功，处理 %d 个要素", num_geometries);
-    } else if (ret == -2) {
-        snprintf(result->status_message, sizeof(result->status_message),
-                "矢量几何均位于 TIFF 地理范围之外，无法融合");
-    } else {
-        snprintf(result->status_message, sizeof(result->status_message),
-                "GeoJSON 整合失败");
+
+    if (!out_raw) { GDALClose(dso); GDALClose(ds); free(mask); free(orig); free(out); return -4; }
+
+    GDALRasterBandH hBando = GDALGetRasterBand(dso, 1);
+    if (GDALRasterIO(hBando, GF_Write, 0, 0, W, H, out_raw, W, H, out_type, 0, 0) != CE_None) {
+        fprintf(stderr, "ERROR: GDALRasterIO write 失败 (%s)\n", CPLGetLastErrorMsg());
+        GDALClose(dso); GDALClose(ds); free(mask); free(orig); free(out);
+        if (out_raw != out) free(out_raw);
+        return -9;
     }
-    
-    return ret;
+
+    /* 保持原始 tif 的 Nodata flag */
+    if (noflag) GDALSetRasterNoDataValue(GDALGetRasterBand(dso, 1), nodata);
+
+    GDALClose(dso);
+    GDALClose(ds);
+    free(mask); free(orig); free(out);
+    if (out_raw != out && out_raw != (void*)orig) free(out_raw);
+
+    result->processing_time_ms = get_time_ms() - start_ms;
+    result->num_features = (int)OGR_L_GetFeatureCount(layer, TRUE);
+    snprintf(result->status_message, sizeof(result->status_message),
+             "整合成功：GDALRasterizeLayersBuf burn=%zu 像素, 耗时 %.1f ms",
+             burned, result->processing_time_ms);
+
+    fprintf(stderr, "[DONE] 融合完毕: %s (burn=%zu, feat=%d, dt=%s, %.1f ms)\n",
+            output_path, burned, result->num_features,
+            GDALGetDataTypeName(out_type), result->processing_time_ms);
+    return 0;
 }
 
+/* --- 公共入口: 按 OGR layer 融合（给 integrate_* 和 auto_integrate 调用） --- */
+
+/* 打开任意支持的矢量文件（shp/kml/geojson/zip+shp 等），返回 layer+count
+ * zip 自动用 /vsizip/ 扫描内部 .shp */
+static OGRDataSourceH open_spatial(const char* path, OGRLayerH *out_layer, int *out_count) {
+    if (!path) return NULL;
+    OGRDataSourceH ods = NULL;
+
+    const char *is_zip = strstr(path, ".zip");
+    if (is_zip) {
+        char *inner = NULL;
+        char dir_path[PATH_MAX];
+        snprintf(dir_path, sizeof(dir_path), "/vsizip/%s", path);
+        VSIDIR *pDir = VSIOpenDir(dir_path, 1, NULL);
+        if (pDir) {
+            const VSIDIREntry *ent;
+            while ((ent = VSIGetNextDirEntry(pDir)) != NULL) {
+                if (ent->pszName && VSI_ISREG(ent->nMode)) {
+                    const char *ext = strrchr(ent->pszName, '.');
+                    if (ext && strcasecmp(ext, ".shp") == 0) {
+                        inner = strdup(ent->pszName); break;
+                    }
+                }
+            }
+            VSICloseDir(pDir);
+        }
+        if (inner) {
+            char vsipath[PATH_MAX];
+            snprintf(vsipath, sizeof(vsipath), "/vsizip/%s/%s", path, inner);
+            free(inner);
+            ods = OGROpen(vsipath, FALSE, NULL);
+        }
+    } else {
+        ods = OGROpen(path, FALSE, NULL);
+    }
+
+    if (!ods) return NULL;
+    *out_layer = GDALDatasetGetLayer(ods, 0);
+    if (!*out_layer) { OGR_DS_Destroy(ods); return NULL; }
+    if (out_count) *out_count = (int)OGR_L_GetFeatureCount(*out_layer, TRUE);
+    return ods;
+}
+
+int integrate_shp_with_tiff(const char* shp_path, const tiff_config_t* tiff,
+                             const char* output_path, integration_result_t* result) {
+    OGRDataSourceH ods = NULL; OGRLayerH layer = NULL; int count = 0;
+    ods = open_spatial(shp_path, &layer, &count);
+    if (!ods) {
+        snprintf(result->status_message, sizeof(result->status_message),
+                 "Shapefile 打开失败: %s", shp_path);
+        return -1;
+    }
+    fprintf(stderr, "[shp] featcnt=%d\n", count);
+    int rc = fuse_ogr_layer_with_tiff_fill(layer, tiff, output_path, 255.0, 0, result);
+    OGR_DS_Destroy(ods);
+    return rc;
+}
+
+int integrate_kml_with_tiff(const char* kml_path, const tiff_config_t* tiff,
+                             const char* output_path, integration_result_t* result) {
+    OGRDataSourceH ods = OGROpen(kml_path, FALSE, NULL);
+    if (!ods) {
+        snprintf(result->status_message, sizeof(result->status_message), "KML 打开失败");
+        return -1;
+    }
+    OGRLayerH layer = GDALDatasetGetLayer(ods, 0);
+    int rc = fuse_ogr_layer_with_tiff_fill(layer, tiff, output_path, 255.0, 0, result);
+    OGR_DS_Destroy(ods);
+    return rc;
+}
+
+int integrate_geojson_with_tiff(const char* geojson_path, const tiff_config_t* tiff,
+                                 const char* output_path, integration_result_t* result) {
+    return integrate_geojson_with_tiff_fill(geojson_path, tiff, output_path, 255.0, result);
+}
+
+int integrate_geojson_with_tiff_fill(const char* geojson_path, const tiff_config_t* tiff,
+                                 const char* output_path, double fill_value,
+                                 integration_result_t* result) {
+    OGRDataSourceH ods = OGROpen(geojson_path, FALSE, NULL);
+    if (!ods) {
+        snprintf(result->status_message, sizeof(result->status_message), "GeoJSON 打开失败");
+        return -1;
+    }
+    OGRLayerH layer = GDALDatasetGetLayer(ods, 0);
+    int rc = fuse_ogr_layer_with_tiff_fill(layer, tiff, output_path, fill_value, 0, result);
+    OGR_DS_Destroy(ods);
+    return rc;
+}
+
+/* 白模 (OBJ) 特殊：先把 OBJ 三角化坐标投到平面生成 GEOS 多边形数组，
+ * 再包装成临时 OGR Memory layer 栅格化 */
 int integrate_whitemodel_with_tiff(const white_model_config_t* model_config,
                                     const tiff_config_t* tiff,
                                     const char* output_path,
                                     integration_result_t* result) {
-    if (!model_config || !tiff || !output_path || !result) return -1;
-    
-    double start_time = get_time_ms();
-    memset(result, 0, sizeof(integration_result_t));
-    
-    fprintf(stderr, "开始整合白模数据与 TIFF...\n");
-    fprintf(stderr, "  OBJ: %s\n", model_config->obj_path);
-    fprintf(stderr, "  TIFF: %s\n", tiff->tiff_path);
-    
-    GEOSGeometry* geometries[1024];
-    memset(geometries, 0, sizeof(geometries));
-    
-    int num_geometries = read_whitemodel_geometries(model_config, geometries, 1024);
-    if (num_geometries == 0) {
-        snprintf(result->status_message, sizeof(result->status_message),
-                "白模数据中未找到几何对象");
+    double start_ms = get_time_ms();
+    memset(result, 0, sizeof(*result));
+
+    GEOSGeometry* polys[1024];
+    int n = read_whitemodel_geometries(model_config, polys, 1024);
+    if (n == 0) {
+        snprintf(result->status_message, sizeof(result->status_message), "白模几何为空");
         return -1;
     }
-    
-    fprintf(stderr, "  读取到 %d 个几何对象\n", num_geometries);
-    num_geometries = clip_geometries_to_tiff_bbox(geometries, num_geometries, tiff);
-    fprintf(stderr, "  裁剪后剩余 %d 个几何对象\n", num_geometries);
-    
-    int ret = project_geometries_to_tiff(geometries, num_geometries, tiff, output_path);
-    
-    for (int i = 0; i < num_geometries; i++) {
-        if (geometries[i]) {
-            GEOSGeom_destroy(geometries[i]);
-        }
+    fprintf(stderr, "[whitemodel] 生成 %d 个 polygon\n", n);
+
+    /* GEOSGeometry → 临时 OGR Memory layer */
+        GDALDatasetH ods_m = GDALGetDriverByName("Memory");
+    if (!ods_m) {
+        for (int i = 0; i < n; i++) GEOSGeom_destroy(polys[i]);
+        return -1;
     }
-    
-    double end_time = get_time_ms();
-    result->processing_time_ms = end_time - start_time;
-    result->num_features = num_geometries;
-    strncpy(result->output_path, output_path, sizeof(result->output_path) - 1);
-    
-    if (ret == 0) {
-        snprintf(result->status_message, sizeof(result->status_message),
-                "白模数据整合成功，处理 %d 个要素", num_geometries);
-    } else {
-        snprintf(result->status_message, sizeof(result->status_message),
-                "白模数据整合失败");
+    OGRDataSourceH ods = OGR_Dr_CreateDataSource(ods_m, "", NULL);
+    OGRLayerH layer = OGR_DS_CreateLayer(ods, "polys", NULL, wkbPolygon, NULL);
+    for (int i = 0; i < n; i++) {
+        GEOSWKTWriter *w = GEOSWKTWriter_create();
+        char *wkt = GEOSWKTWriter_write(w, polys[i]);
+        void *ogr = NULL;
+        OGR_G_CreateFromWkt(&wkt, NULL, &ogr);
+        OGRFeatureH f = OGR_F_Create(OGR_L_GetLayerDefn(layer));
+        OGR_F_SetGeometryDirectly(f, (OGRGeometryH)ogr);
+        OGR_L_CreateFeature(layer, f);
+        OGR_F_Destroy(f);
+        GEOSWKTWriter_destroy(w); GEOSGeom_destroy(polys[i]);
+        free(wkt);
     }
-    
-    return ret;
+
+    int rc = fuse_ogr_layer_with_tiff_fill(layer, tiff, output_path, 255.0, 0, result);
+    OGR_DS_Destroy(ods);
+    result->processing_time_ms = get_time_ms() - start_ms;
+    return rc;
 }
 
 int auto_integrate_spatial_with_tiff(const char* spatial_data_path,
                                       const char* tiff_path,
                                       const char* output_path,
                                       integration_result_t* result) {
-    /* 历史行为：默认填充值 255 */
     return auto_integrate_spatial_with_tiff_fill(spatial_data_path, tiff_path,
                                                  output_path, 255.0, result);
 }
 
-/* 带 fill_value 版本：GeoJSON 通道矢量范围内像素以该值填充（需求 89） */
 int auto_integrate_spatial_with_tiff_fill(const char* spatial_data_path,
                                       const char* tiff_path,
                                       const char* output_path,
                                       double fill_value,
                                       integration_result_t* result) {
     if (!spatial_data_path || !tiff_path || !output_path || !result) return -1;
-    
-    fprintf(stderr, "自动整合空间数据与 TIFF...\n");
-    fprintf(stderr, "  空间数据：%s（默认确认所有选项）\n", spatial_data_path);
-    fprintf(stderr, "  TIFF：%s\n", tiff_path);
-    
-    spatial_data_type_t format = detect_spatial_format(spatial_data_path);
-    fprintf(stderr, "  检测到格式：%d\n", format);
-    
+
+    fprintf(stderr, "自动整合 (GDALRasterizeLayersBuf 路径)...\n");
+    fprintf(stderr, "  空间数据：%s\n  TIFF：%s\n  fill=%.4f\n",
+            spatial_data_path, tiff_path, fill_value);
+
     tiff_config_t tiff;
-    int ret = read_tiff_metadata(tiff_path, &tiff);
-    if (ret != 0) {
+    if (read_tiff_metadata(tiff_path, &tiff) != 0) {
         snprintf(result->status_message, sizeof(result->status_message),
-                "TIFF 元数据读取失败");
+                 "TIFF 元数据读取失败");
         return -1;
     }
-    
-    switch (format) {
-        case SPATIAL_SHAPEFILE:
-            return integrate_shp_with_tiff(spatial_data_path, &tiff, output_path, result);
-        case SPATIAL_KML:
-            return integrate_kml_with_tiff(spatial_data_path, &tiff, output_path, result);
-        case SPATIAL_GEOJSON:
-            return integrate_geojson_with_tiff_fill(spatial_data_path, &tiff,
-                                                    output_path, fill_value, result);
-        case SPATIAL_OBJ:
-        {
-            white_model_config_t model_config;
-            memset(&model_config, 0, sizeof(model_config));
-            strncpy(model_config.obj_path, spatial_data_path, sizeof(model_config.obj_path) - 1);
-            model_config.base_height = 0;
-            model_config.scale_factor = 1.0;
-            return integrate_whitemodel_with_tiff(&model_config, &tiff, output_path, result);
-        }
-        default:
-            snprintf(result->status_message, sizeof(result->status_message),
-                    "不支持的空间数据格式");
-            return -1;
+
+    spatial_data_type_t format = detect_spatial_format(spatial_data_path);
+    fprintf(stderr, "  检测格式：%d\n", format);
+
+    if (format == SPATIAL_OBJ) {
+        white_model_config_t mc = {0};
+        strncpy(mc.obj_path, spatial_data_path, sizeof(mc.obj_path) - 1);
+        mc.base_height = 0; mc.scale_factor = 1.0;
+        return integrate_whitemodel_with_tiff(&mc, &tiff, output_path, result);
     }
+
+    /* shp/kml/geojson 统一路径：OGROpen → layer → fuse */
+    OGRDataSourceH ods = NULL; OGRLayerH layer = NULL; int count = 0;
+    ods = open_spatial(spatial_data_path, &layer, &count);
+    if (!ods) ods = OGROpen(spatial_data_path, FALSE, NULL);
+    if (!ods) {
+        snprintf(result->status_message, sizeof(result->status_message),
+                 "空间数据打开失败: %s", spatial_data_path);
+        return -3;
+    }
+    if (!layer) layer = GDALDatasetGetLayer(ods, 0);
+
+    int rc = fuse_ogr_layer_with_tiff_fill(layer, &tiff, output_path, fill_value, 0, result);
+    OGR_DS_Destroy(ods);
+    return rc;
 }
